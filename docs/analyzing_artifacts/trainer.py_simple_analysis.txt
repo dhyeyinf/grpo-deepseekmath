@@ -1,0 +1,236 @@
+# Logic Analysis for `trainer.py` — SupervisedTrainer (SFT Stage)
+
+## 1. Purpose and Role in the Pipeline
+
+The `SupervisedTrainer` class is responsible for **Supervised Fine-Tuning (SFT)**, which fine-tunes the pre-trained `PolicyModel` (DeepSeekMath-7B) on a curated instruction dataset of approximately 776K examples.
+
+According to the paper:
+- Training examples are randomly concatenated until reaching a maximum context length of 4K tokens.
+- The model is trained for **500 steps** with a **batch size of 256** and a **constant learning rate of 5e-5**.
+- Loss function: standard **cross-entropy** over target tokens.
+
+This module must integrate cleanly with the broader pipeline:
+- Takes a `PolicyModel` instance (from `model.py`)
+- Uses a `DatasetLoader` (from `data_loader.py`) to provide tokenized data
+- Leverages utilities from `utils.py` for optimizer/scheduler creation and seeding
+- Reads configuration from `config.py`
+
+---
+
+## 2. Class Interface
+
+```python
+class SupervisedTrainer:
+    def __init__(
+        self,
+        model: PolicyModel,
+        dataloader: DataLoader,
+        optimizer: Optimizer,
+        scheduler: LRScheduler,
+        config: Config
+    ):
+        ...
+
+    def train(self) -> None:
+        ...
+
+    def save_checkpoint(self, path: str) -> None:
+        ...
+```
+
+### Dependencies:
+- `PolicyModel`: from `model.py`, provides `forward(input_ids, attention_mask)` returning logits.
+- `DataLoader`: from `torch.utils.data`, wrapping dataset from `data_loader.py`.
+- `Optimizer`: typically `torch.optim.AdamW`, created via `utils.create_optimizer()`.
+- `LRScheduler`: optional but supported for flexibility (paper uses constant LR).
+- `Config`: centralized configuration object holding training hyperparameters.
+
+---
+
+## 3. Initialization Logic (`__init__`)
+
+### Inputs:
+- `model`: A pre-initialized `PolicyModel` instance.
+- `dataloader`: A PyTorch `DataLoader` yielding batches of tokenized data. Each batch should contain:
+  - `input_ids`: Tensor of shape `[batch_size, seq_len]`
+  - `attention_mask`: Tensor of shape `[batch_size, seq_len]`
+  - `labels`: Tensor of shape `[batch_size, seq_len]` (shifted internally if needed)
+- `optimizer`: Created externally using `utils.create_optimizer()` based on config.
+- `scheduler`: Optional, created using `utils.get_lr_scheduler()` if dynamic scheduling is enabled.
+- `config`: Global `Config` object with access to:
+  - `cfg.sft.batch_size`
+  - `cfg.sft.learning_rate`
+  - `cfg.sft.num_steps`
+  - `cfg.model.max_context_length`
+  - `cfg.logging.*`
+  - `cfg.hardware.*`
+
+### Internal Setup:
+- Store references to model, optimizer, scheduler, config.
+- Move model to appropriate device (GPU/CPU).
+- Enable mixed-precision training using `torch.cuda.amp.GradScaler` and `autocast`, as specified in config.
+- Initialize internal state:
+  - `current_step`: counter for training steps
+  - `global_rank`: for distributed training awareness
+  - Logging utilities (e.g., W&B integration if enabled)
+- Validate that input shapes match expected dimensions (e.g., sequence length ≤ max_context_length).
+
+### Error Handling:
+- Raise `ValueError` if optimizer or dataloader is missing.
+- Warn if model is not moved to GPU when available.
+- Validate config fields exist before accessing them.
+
+---
+
+## 4. Training Loop (`train`)
+
+### Flow:
+1. Set model to training mode via `model.train()`.
+2. Iterate over `dataloader` for up to `cfg.sft.num_steps` iterations.
+3. For each batch:
+   - Move batch tensors to GPU (if available).
+   - Call `train_step(batch)` to compute loss and perform backprop.
+   - If step % log_interval == 0 → log current loss/metrics.
+   - If step % checkpoint_interval == 0 → optionally save intermediate checkpoint.
+4. After loop completes, call `save_checkpoint(final_path)`.
+
+### Edge Cases:
+- If dataset is smaller than `num_steps * batch_size`, reuse it with repetition or raise warning.
+- Handle last partial batch gracefully.
+- Detect and skip empty batches.
+- Support early stopping if configured.
+
+### Integration Points:
+- Uses `utils.set_seed()` at start for reproducibility.
+- Logs metrics via W&B if `cfg.logging.framework == 'wandb'`.
+- Respects `cfg.hardware.precision` setting (fp16/bf16/fp32).
+
+---
+
+## 5. Core Training Step (`train_step`)
+
+### Inputs:
+- A single batch dict containing:
+  - `input_ids`: `[B, T]`
+  - `attention_mask`: `[B, T]`
+  - `labels`: `[B, T]` (already aligned with input_ids; padding handled by attention_mask)
+
+### Process:
+1. **Mixed Precision Context**: Wrap forward pass in `with torch.cuda.amp.autocast(enabled=use_amp):`
+2. **Forward Pass**: `logits = model.forward(input_ids=input_ids, attention_mask=attention_mask)`
+3. **Loss Computation**:
+   - Shift logits and labels appropriately to align predictions with targets.
+   - Compute cross-entropy loss only on non-padding positions.
+   - Optionally apply label smoothing if specified in config (not mentioned in paper—default off).
+4. **Backward Propagation**:
+   - Scale loss using GradScaler (if AMP enabled): `scaler.scale(loss).backward()`
+   - Unscale gradients before clipping: `scaler.unscale_(optimizer)`
+   - Apply gradient clipping (from `cfg.train.gradient_clipping`)
+   - Update parameters: `scaler.step(optimizer)` and `scaler.update()`
+5. **Scheduler Step** (if applicable): `scheduler.step()`
+6. **Return**: scalar loss value (float)
+
+### Notes:
+- Labels are assumed to be aligned with inputs (i.e., no separate shifting required inside trainer unless model expects different alignment).
+- Padding tokens ignored during loss computation automatically due to attention mask.
+- Avoid recomputing embeddings or hidden states multiple times per step (performance-critical path).
+
+### Error Conditions:
+- Raise RuntimeError if loss becomes NaN or Inf.
+- Log gradient norms periodically for debugging.
+- Ensure no memory leaks by detaching unnecessary tensors.
+
+---
+
+## 6. Checkpoint Saving (`save_checkpoint`)
+
+### Path Handling:
+- Accept user-provided string path.
+- Create directory structure if it doesn't exist.
+
+### What to Save:
+- Model state dictionary (`model.state_dict()`)
+- Optimizer state dict (`optimizer.state_dict()`)
+- Scheduler state dict (optional)
+- Current training step number
+- Configuration snapshot (JSON/YAML dump)
+- RNG states (torch, CUDA, Python) for exact reproducibility
+
+### Format:
+- Use `safetensors` for model weights (per package requirement)
+- Use `.pt` or `.bin` for optimizer states
+- Store metadata in accompanying YAML file
+
+### Naming Convention:
+- Follow pattern: `{checkpoint_dir}/step_{step}_{timestamp}.safetensors`
+
+### Safety Checks:
+- Ensure sufficient disk space before saving
+- Atomic writes where possible (write temp file then rename)
+
+---
+
+## 7. Integration with Other Modules
+
+| Module         | Interaction                                                                 |
+|----------------|------------------------------------------------------------------------------|
+| `Config`       | Provides all hyperparameters; loaded once and passed into trainer            |
+| `PolicyModel`  | Used for forward propagation; must support standard HuggingFace interface    |
+| `DataLoader`   | Supplies tokenized batches; must yield compatible structures               |
+| `utils.py`     | Supplies helper functions like `set_seed`, `create_optimizer`, etc.          |
+| `main.py`      | Orchestrates calls to create trainer, run training, and evaluate             |
+
+---
+
+## 8. Compliance with Config Settings
+
+Ensure the following values are read directly from `config.yaml`:
+
+```yaml
+sft:
+  num_steps: 500
+  batch_size: 256
+  learning_rate: 5e-5
+  lr_schedule: "constant"
+  optimizer:
+    type: "AdamW"
+    beta1: 0.9
+    beta2: 0.95
+    weight_decay: 0.1
+  max_context_length: 4096
+  precision: "fp16"
+```
+
+Also relevant:
+- `logging.save_interval_steps: 1000`
+- `logging.checkpoint_dir: ./checkpoints`
+
+Do **not hardcode** any values like LR or step count—always reference via `config.get(key, default)` or direct attribute access.
+
+---
+
+## 9. Key Assumptions
+
+- Input sequences are already tokenized and packed to fit within `max_context_length`.
+- Labels align exactly with input_ids (no offset shifting needed inside trainer).
+- Attention masks correctly indicate valid vs. padding positions.
+- Mixed precision is preferred for speed/memory efficiency (as per paper’s hardware setup).
+- No special loss weighting schemes beyond standard cross-entropy.
+- Distributed training support (DDP) is optional but future-proofed.
+
+---
+
+## 10. Testing Considerations
+
+Before integrating with full pipeline:
+- Unit test `train_step()` with small synthetic data (e.g., random integers for input_ids).
+- Confirm backward pass works under both FP32 and AMP modes.
+- Verify checkpoint loads back successfully into a fresh model instance.
+- Check that logs appear correctly in console/W&B dashboard.
+- Validate that changing config values affects behavior accordingly.
+
+---
+
+## Summary
+
+The `SupervisedTrainer` implements a straightforward yet robust supervised fine-tuning loop tailored for instruction-tuned math models. It supports mixed precision, configurable optimizers/schedulers, checkpointing, and detailed logging—all driven by the global `Config`. Its design ensures modularity, testability, and compliance with both the academic paper’s methodology and the system-wide software architecture laid out in the plan and design documents.

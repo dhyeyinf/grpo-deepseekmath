@@ -1,0 +1,68 @@
+### Logic Analysis for `tokenizer.py`
+
+#### 1. Overview
+The `Tokenizer` class encapsulates a SentencePiece BPE tokenizer trained on the DeepSeekMath corpus. It provides methods to train the tokenizer from raw text files, encode text to token IDs, decode token IDs back to text, and query the vocabulary size. The class is designed to be a central utility used by both the data loading pipeline (`dataset_loader.py`) and the evaluation module (`evaluator.py`), ensuring consistent tokenization across all stages.
+
+#### 2. Class: `Tokenizer`
+
+##### 2.1 `__init__(self, vocab_size: int, **kwargs)`
+- **Purpose**: Initialize the tokenizer configuration and optionally load a pre-trained model.
+- **Parameters**:
+  - `vocab_size` (int): Target vocabulary size (100,000 as per config).
+  - `**kwargs`: Additional SentencePiece parameters (`model_type`, `byte_fallback`, `add_bos`, `add_eos`, `model_path`).
+- **Behavior**:
+  - Stores configuration parameters.
+  - Checks if a SentencePiece model already exists at `model_path`. If so, loads it into `self.processor` (a `sentencepiece.SentencePieceProcessor` instance). If not, `self.processor` remains `None` until `train()` is called.
+- **Key Design Note**: The constructor does **not** train the tokenizer; training is deferred to the explicit `train()` method.
+
+##### 2.2 `train(self, corpus_paths: Union[str, List[str]]) -> None`
+- **Purpose**: Train the SentencePiece tokenizer on the provided corpus files.
+- **Parameters**:
+  - `corpus_paths`: A single file path (str) or a list of file paths containing raw text (e.g., shards of the DeepSeekMath corpus).
+- **Behavior**:
+  - Reads all text files, concatenates the content, and trains a SentencePiece model with the configuration specified in `__init__` (vocab size, BPE model type, byte fallback, etc.).
+  - Saves the trained model to `self.model_path` (default `./tokenizer/spm.model`).
+  - Loads the newly trained model into `self.processor` so that subsequent `encode`/`decode` calls work immediately.
+- **Dependencies**: `sentencepiece` library.
+- **Key Interface**: After training, the tokenizer is ready for encoding/decoding and is persisted to disk for reuse.
+
+##### 2.3 `encode(self, text: str) -> List[int]`
+- **Purpose**: Convert a string of text into a list of token IDs.
+- **Parameters**:
+  - `text`: Input string to tokenize.
+- **Returns**: List of integer token IDs.
+- **Behavior**:
+  - Delegates to `self.processor.Encode(text)`.
+  - Raises a `RuntimeError` if `self.processor` is `None` (i.e., the tokenizer has not been trained or loaded).
+- **Usage**: Used by `DatasetLoader` to tokenize training/evaluation examples and by `Evaluator` to tokenize prompts.
+
+##### 2.4 `decode(self, ids: List[int]) -> str`
+- **Purpose**: Convert a list of token IDs back to the original text string.
+- **Parameters**:
+  - `ids`: List of token IDs.
+- **Returns**: Decoded string.
+- **Behavior**:
+  - Delegates to `self.processor.Decode(ids)`.
+  - Raises a `RuntimeError` if `self.processor` is `None`.
+- **Usage**: Used in evaluation to detokenize model outputs for comparison with ground truth (e.g., exact-match accuracy).
+
+##### 2.5 `vocab_size(self) -> int`
+- **Purpose**: Return the vocabulary size of the tokenizer.
+- **Returns**: Integer vocabulary size (100,000).
+- **Behavior**:
+  - Returns the `vocab_size` configured at initialization. If a model is loaded, it could also query `self.processor.GetPieceSize()` for the actual size, but the design specifies returning the configured value.
+- **Usage**: Used by model initialization to ensure the embedding layer matches the tokenizer vocabulary.
+
+#### 3. Dependencies
+- **`sentencepiece`**: The underlying library for BPE tokenization. Must be installed (`sentencepiece>=0.1.99`).
+- **Standard Library**: `os`, `typing` (for `Union`, `List`).
+
+#### 4. Key Interfaces and Integration Points
+- **Exported Instance**: The design specifies that `tokenizer.py` exports a tokenizer instance used by `dataset_loader.py` and `evaluator.py`. This is typically achieved by instantiating a global `Tokenizer` object in `main.py` and passing it to other modules, or by having each module instantiate its own `Tokenizer` with the same configuration.
+- **Consistency**: The same tokenizer (same vocab, same model file) must be used for training data preprocessing, SFT data preprocessing, and evaluation to ensure token ID alignment.
+- **Config Alignment**: The `Tokenizer` reads its parameters from the `tokenizer` section of `config.yaml` (vocab size, model type, byte fallback, etc.), ensuring reproducibility.
+
+#### 5. Alignment with the Paper
+- The paper explicitly states a **100K vocabulary** size and uses a **BPE** tokenizer trained on the DeepSeekMath corpus. The `Tokenizer` class directly supports this.
+- The tokenizer is used to process the 120.2B-token corpus and to tokenize all evaluation prompts, ensuring that the tokenization pipeline is identical across pre-training, SFT, RL, and evaluation stages.
+- The `train()` method implements the iterative data collection pipeline: after each iteration of corpus refinement, the tokenizer can be (re-)trained on the updated corpus, though in practice the paper trains the tokenizer once on the final 120B-token corpus.

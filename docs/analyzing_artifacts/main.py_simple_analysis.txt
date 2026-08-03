@@ -1,0 +1,215 @@
+# Logic Analysis: main.py
+
+## Overview
+
+The `main.py` script serves as the central orchestrator for the DeepSeekMath reproduction pipeline. It coordinates all major components according to the experimental methodology described in the paper, ensuring alignment with the configuration parameters specified in `config.yaml`.
+
+## Core Logic Flow
+
+### 1. Argument Parsing and Configuration Initialization
+
+```python
+# Expected flow:
+# 1. Parse CLI arguments for mode selection (pretrain/sft/grpo/evaluate/full)
+# 2. Load config.yaml into structured Config object
+# 3. Override config values via command-line arguments
+# 4. Validate required configuration sections
+```
+
+**Key Dependencies**:
+- Command-line argument parsing for execution mode selection
+- YAML configuration file loading
+- Config validation for required parameters
+
+**Configuration Access Pattern**:
+- Nested access via `config.model.*`, `config.data.*`, `config.training.*`
+- Mode-specific configuration extraction (e.g., `config.grpo.group_size`)
+
+### 2. Reproducibility Setup
+
+```python
+# Expected flow:
+# 1. Set random seeds for torch, numpy, random
+# 2. Configure deterministic operations where applicable
+# 3. Log seed value for experiment reproducibility
+```
+
+**Configuration Reference**: 
+- `config.training.seed` or `config.grpo.seed` (value: 42)
+
+### 3. Tokenizer Construction/Loading
+
+```python
+# Expected flow:
+# 1. Check if pre-trained tokenizer exists at `config.tokenizer.model_path`
+# 2. If not, train SentencePiece tokenizer on corpus
+# 3. Save trained tokenizer model
+# 4. Verify vocabulary size matches config (100K)
+```
+
+**Critical Considerations**:
+- Must ensure tokenizer is consistent across all pipeline stages
+- Handle both training (needs vocabulary coverage) and evaluation (needs exact match)
+- Support multilingual text (English and Chinese as per `config.data.languages`)
+
+### 4. Data Preparation
+
+```python
+# Expected flow:
+# 1. Initialize DatasetLoader with tokenizer and config
+# 2. For pre-training: load tokenized DeepSeekMath corpus shards
+# 3. For SFT/GRPO: load instruction datasets with proper formatting
+# 4. Create PyTorch DataLoaders with configured batch sizes
+```
+
+**Configuration References**:
+- `config.data.corpus.total_tokens` for corpus loading
+- `config.data.sft.total_examples` and `config.data.sft.tasks` for instruction data
+- `config.data.grpo.num_questions` for RL training data
+- Batch sizes from respective training mode configs
+
+### 5. Model Initialization
+
+```python
+# Expected flow:
+# 1. Load base checkpoint from `config.model.base_checkpoint`
+# 2. Initialize PolicyModel with architecture parameters
+# 3. Move model to appropriate device(s)
+# 4. Initialize optimizer with configured parameters
+```
+
+**Architecture Parameters**:
+- `config.model.hidden_size`: 4096
+- `config.model.num_layers`: 32
+- `config.model.num_attention_heads`: 16
+- `config.model.vocab_size`: 100000
+- `config.model.max_context_length`: 4096
+
+### 6. Supervised Fine-Tuning Execution
+
+```python
+# Expected flow:
+# 1. Check if SFT mode is enabled
+# 2. Initialize SupervisedTrainer with:
+#    - PolicyModel
+#    - Instruction DataLoaders
+#    - Optimizer (from config)
+#    - Config subset for SFT parameters
+# 3. Execute training loop for specified steps
+# 4. Periodically save checkpoints
+```
+
+**Training Parameters**:
+- Steps: `config.sft.num_steps` (500)
+- Batch size: `config.sft.batch_size` (256)
+- Learning rate: `config.sft.learning_rate` (5e-5)
+- Optimizer beta values and weight decay from config
+
+### 7. Reinforcement Learning Execution
+
+```python
+# Expected flow:
+# 1. Initialize RewardModel from config
+# 2. Create GRPOTrainer with:
+#    - PolicyModel
+#    - RewardModel
+#    - Instruction Question DataLoader
+#    - GRPO-specific config parameters
+# 3. For each iteration:
+#    a. Sample group of outputs per question
+#    b. Compute and normalize rewards
+#    c. Calculate advantages
+#    d. Update policy with GRPO objective
+#    e. Update reward model with replay buffer
+# 4. Save final checkpoint and reward model
+```
+
+**GRPO Parameters**:
+- Group size: `config.grpo.group_size` (64)
+- KL coefficient: `config.grpo.kl_coefficient` (0.04)
+- Clip epsilon: `config.grpo.clip_epsilon` (0.2)
+- Policy learning rate: `config.grpo.policy.learning_rate` (1e-6)
+- Reward model learning rate: `config.grpo.reward_model.learning_rate` (2e-5)
+- Number of iterations: `config.grpo.num_iterations` (2)
+
+### 8. Evaluation Execution
+
+```python
+# Expected flow:
+# 1. Initialize Evaluator with model and tokenizer
+# 2. For each benchmark in config:
+#    a. Load benchmark data
+#    b. Apply appropriate prompting format (CoT, PoT, tool-integrated)
+#    c. Generate predictions with configured parameters
+#    d. Apply aggregation (self-consistency, Maj@K, etc.)
+#    e. Compute and store metrics
+# 3. Generate comprehensive evaluation report
+# 4. Log all results
+```
+
+**Evaluation Parameters**:
+- Self-consistency samples: `config.evaluation.self_consistency.num_samples` (64)
+- Temperature: `config.evaluation.self_consistency.temperature` (0.7)
+- Benchmark-specific configurations from `config.evaluation.benchmarks`
+
+## Error Handling and Validation
+
+### Pre-Execution Validation
+1. Verify checkpoint paths exist for model initialization
+2. Confirm tokenizer model exists or can be trained
+3. Validate data paths for all required datasets
+4. Check GPU/memory availability for chosen batch size
+
+### Runtime Validation
+1. Monitor training loss for divergence
+2. Validate checkpoint saving succeeds
+3. Confirm gradient norms are within expected ranges
+4. Verify reward model updates improve or maintain performance
+
+## Logging and Monitoring
+
+### Training Logs
+- Loss values at regular intervals (`config.logging.log_interval_steps`)
+- Learning rate schedules
+- Gradient norms and parameter updates
+- Memory usage and throughput metrics
+
+### Experiment Tracking
+- W&B integration with project name from `config.logging`
+- Hyperparameter logging
+- Metrics visualization
+- Checkpoint versioning
+
+## Key Implementation Considerations
+
+### 1. Configuration Hierarchy
+The implementation must respect the nested configuration structure:
+```
+main.py
+├── config.yaml (global settings)
+├── model-specific configs (model, sft, grpo, evaluation)
+└── mode-specific overrides (CLI args)
+```
+
+### 2. Component Interoperability
+Each module must maintain clean interfaces:
+- Tokenizer must support encode/decode consistently
+- PolicyModel must provide forward/sample methods
+- DataLoaders must return batches in expected format
+- Evaluator must consume model outputs correctly
+
+### 3. Resource Management
+- Proper device placement for multi-GPU setups
+- Memory-efficient data loading for large corpora
+- Gradient checkpointing for large models
+- Mixed precision training where configured
+
+### 4. Reproducibility
+- Fixed random seeds throughout
+- Deterministic operation where possible
+- Complete logging of hyperparameters
+- Version control of code and data
+
+## Conclusion
+
+The `main.py` script synthesizes all pipeline components following the rigorous methodology established in the DeepSeekMath paper. Its design ensures faithful reproduction of the experimental setup while maintaining flexibility for different execution modes and configuration modifications. The logic flow strictly adheres to the configuration parameters, enabling precise replication of the reported results.

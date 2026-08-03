@@ -1,0 +1,87 @@
+### 1.  Overall Responsibility  
+
+`DatasetLoader` is the **single source of truth** for all raw and processed data that enters the training pipeline.  
+Its job is to:
+
+| Sub‑task | What it does | How it achieves it |
+|----------|--------------|--------------------|
+| **A. Corpus ingestion** | Pull the **DeepSeekMath Corpus** (the 120 B‑token math pages) from the pre‑processed binary shards on disk. | - Opens a `torch.utils.data.Dataset` that lazily reads shard files (`*.bin`). <br>- Decodes each shard index, seeks to the requested linear offset, and parses the stored token IDs (`torch.long`). |
+| **B. Instruction‑tuning data loading** | Load the curated **instruction set** (≈ 776 K examples) that covers CoT, PoT and tool‑integrated reasoning for English and Chinese tasks. | - Reads a JSONL / CSV file generated from the annotation pipeline. <br>- Applies the `Tokenizer` to convert prompts and solutions into token IDs. |
+| **C. Dataset stitching & shuffling** | Merge the math corpus shards with the instruction set to produce a **single, interleaved training stream**. | - Implements a `torch.utils.data.IterableDataset` that yields `(input_ids, attention_mask, labels)` tuples. <br>- Uses a **deterministic RNG** seeded in `config.yaml` to shuffle epoch ordering while preserving reproducibility. |
+| **D. Tokenization** | Convert raw text → discrete token IDs **once** and cache the results to avoid repeated tokenization overhead during training. | - Calls `Tokenizer.encode()` (from `tokenizer.py`). <br>- Stores the tokenized output with its length so that the DataLoader can generate a correct `attention_mask`. |
+| **E. Ready‑to‑feed PyTorch DataLoader** | Package the dataset into a `torch.utils.data.DataLoader` that respects batch size, shuffling, multi‑process prefetch, and padding. | - Applies `collate_fn` that pads to `max_context_length` (`config.model.max_context_length`). <br>- Returns `input_ids`, `attention_mask`, and optionally `labels` (the continuation of the prompt). |
+| **F. Return types** | Provide clean, typed interfaces for downstream modules. | - Public methods expose Python `IterableDataset` and `DataLoader` objects that can be handed directly to `SupervisedTrainer` or `GRPOTrainer`. |
+| **G. De‑contamination guard** | Ensure that **benchmark contaminated** tokens are filtered out **before** they ever appear in a `Dataset`. | - Uses the de‑contamination specification from `config.yaml` to check 10‑gram (or 3‑gram) overlaps with benchmark corpora. <br>- If a page fails the filter, it is **skipped**; the Decontamination layer raises a flag to the main loop which logs the removal count. |
+
+---
+
+### 2.  Interaction Handbook  
+
+| Module | What it Needs from `DatasetLoader` | How it Receives It |
+|--------|-----------------------------------|--------------------|
+| **`Config`** (central config singleton) | Reads hyper‑parameters that control the data flow (`batch_size`, `max_context_length`, `train_split_ratio`, `repeat_dataset`, etc.). | `DatasetLoader.__init__(self, config, tokenizer)` reads `config.data.*` and `config.model.max_context_length`. |
+| **`Tokenizer`** | Produces token IDs for new raw text (e.g., new instruction examples that were stored in plain text). | `DatasetLoader` creates an **instance** of `Tokenizer` that is passed in; it does **not** instantiate a new tokenizer each time – shared reference. |
+| **`PolicyModel` / `RewardModel`** | Consumes batches of tensors for forward passes (`input_ids`, `attention_mask`). | The **DataLoader** returned by `create_dataloader()` yields batches directly consumable by these models. |
+| **`SupervisedTrainer`** | Calls `train()` → iterates over batch loader → performs loss computation. | Obtains the `IterableDataset` from `DatasetLoader.load_math_corpus()` (for pre‑training) **and** the instruction dataset from `DatasetLoader.load_instruction_data()`. The trainer merges them using `torch.utils.data.random_split` or `ConcatDataset`. |
+| **`GRPOTrainer`** | During RL, needs to **sample** a group of completions per question (e.g., 64) from the current policy. | The trainer calls `DatasetLoader.load_instruction_data()` to get the base prompts, then uses `PolicyModel.sample()` to generate candidate outputs; the resulting token IDs are fed back into the reward model. |
+| **`Evaluator`** | During evaluation needs to tokenize **test prompts** on‑the‑fly and optionally generate answers. | The evaluator re‑uses the same `Tokenizer` instance, ensuring that test and training tokenizations are perfectly aligned. |
+
+---
+
+### 3.  Detailed Method Flow  
+
+| Method | Execution Steps (high‑level) | Important Calls / Dependencies |
+|--------|------------------------------|-------------------------------|
+| `load_math_corpus(self)` | 1. **Indexation** – Build an index of shard files (`shard_0.bin`, `shard_1.bin`, …) and the total token count per shard (already known from preprocessing). <br>2. **Offset calculation** – Convert a global token offset into `(shard_idx, local_offset)`. <br>3. **Reading** – Open a file handle, `seek(local_offset)`, read `num_tokens` bytes, deserialize into a list/array of `int64` IDs. <br>4. **Filtering** – Apply **de‑contamination**: for each line, check whether any 10‑gram (or 3‑gram) matches a benchmark entry; skip if contaminated. <br>5. **Yield** – Return a generator that lazily yields `(token_ids, length)` pairs. | - Uses `torch.load()` on the binary shard (or custom `np.memmap` for speed). <br>- Calls `Tokenizer.encode()` **only once** at preprocessing time; during the generator it yields already tokenized IDs, so no runtime tokenization occurs. <br>- De‑contamination uses `config.data.decontamination.*` and a pre‑built 10‑gram index (loaded from a pickle). |
+| `load_instruction_data(self, tasks: List[str])` | 1. **Task selector** – Iterate over `tasks` list from config (e.g., `/english/` + `/chinese/`). <br>2. **File loading** – Use `datasets.load_dataset` to read the JSONL/CSV that stores prompts & solutions for those tasks. <br>3. **Formatting** – For each entry, build the *exact* prompt template used during SFT (see `config.sft.formats`). <br>4. **Tokenization** – Pass the generated text through `Tokenizer.encode()` to obtain `input_ids`. The label portion (the solution) is also tokenized – stored separately for loss masking later. <br>5. **Return** – Provide an `IterableDataset` that yields `(prompt_ids, solution_ids, full_input_ids, attention_mask)`. | - Depends on `Tokenizer.encode()` and on `datasets` library for fast streaming. <br>- Must respect `config.model.max_context_length`; if the concatenated prompt+solution exceeds it, truncation occurs (front‑truncation policy: keep the tail of the solution). |
+| `create_dataloader(self, dataset_type: str = "math_corpus", **loader_kwargs)` | 1. **Select source** – If `dataset_type == "math_corpus"` → call `load_math_corpus()`. <br>2. Else if `dataset_type == "instruction"` → call `load_instruction_data(self.config.data.sft.tasks)`. <br>3. **Wrap** – Convert the resulting generator / `IterableDataset` into a **PyTorch DataLoader** using `torch.utils.data.DataLoader`. <br>4. **Collation** – Define an internal `collate_fn` that: <br>&nbsp;&nbsp;‑ Pads sequences to `self.config.model.max_context_length`. <br>&nbsp;&nbsp;‑ Creates `attention_mask` (1 where token != pad_id). <br>&nbsp;&nbsp;‑ Optionally builds `labels` by shifting `input_ids` right by one position (standard language‑model training target). <br>5. **Shuffling** – Set `shuffle=True` for instruction data; for the massive math corpus we use a *pre‑shuffled* index (the corpus is already token‑shuffled during preprocessing). <br>6. **Return** – Provide the `DataLoader` object together with a `len(dataset)` (computed via the generator length or approximated). | - **Dependencies:** `torch.utils.data.DataLoader`, `DatasetLoader.__collate_fn__(batch)`. <br>- **Configuration impact:** `loader_kwargs` may override `batch_size`, `num_workers`, `pin_memory`, etc., but defaults are derived from `config.train.batch_size` (for SFT) or `config.grpo.batch_size` (for RL). <br>- **Cache** – The collated batches are *not* cached; they are generated on‑the‑fly to keep memory footprint low. |
+| `update_cached_datasets(self)` (internal helper) | If the same dataset is requested repeatedly (e.g., by multiple trainers), the loader may materialise a list of tokenized batches to avoid re‑reading shards. This is optional and only used when `self.config.data.cache_if_fits` is `True` and total size fits into RAM. | - Calls `self.load_math_corpus()` and converts the result into a `torch.utils.data.TensorDataset`. |
+
+---
+
+### 4.  Design Choices Inferred from the Configuration  
+
+| Config Section | Variable | Logic Implication for `DatasetLoader` |
+|----------------|----------|--------------------------------------|
+| `model.max_context_length` | `4096` | All token sequences must be **truncated or padded** to exactly 4096 tokens. The loader’s collate function pads with `<pad>` id and creates a binary mask. |
+| `data.corpus` | `deepseekmath: 0.56` (and other ratios) | The **weight** of each sub‑corpus when constructing the final stream is driven by these fractions; `DatasetLoader` uses a *weighted random sampler* to respect the distribution. |
+| `data.fasttext_classifier` | `iterations: 4` | The loader **expects** that a pre‑filtered list of token shards already exists; no training of FastText is performed in the Python side – it is a separate script; however the loader verifies that the shard filenames follow the naming convention `deepseek_math_iter{i}_*.bin`. |
+| `data.decontamination` | `long_ngram_size: 10`, `short_ngram_size: 3` | The loader loads a **pre‑computed hashmap** of benchmark 10‑grams and 3‑grams; each line is tested against this hashmap before being yielded. |
+| `sft.total_examples` | `776000` | The loader knows the exact length of the instruction file and will **stop** iteration after that many examples (unless `repeat_dataset=True` is set). |
+| `grpo.group_size` | `64` | When `GRPOTrainer` later asks the loader for *instruction* data, it will request **groups of 64 distinct questions** at once; the loader therefore must be able to return a contiguous block of prompts so that the trainer can easily sample 64 completions per group. This influences how the internal iterator maintains state (e.g., `self.current_group_start`). |
+| `evaluation.benchmarks` | Several entries with `num_shots` | The evaluator may request *few‑shot* templates; however the loader used in evaluation does **not** need to generate batches, only to feed single prompts. This is why the loader contains a small `prepare_prompt(self, prompt_text)` helper used only by `Evaluator`. |
+| `hardware` | `precision: fp16` | All tensors produced by the loader are explicitly cast to `torch.float16` if `torch.cuda.is_available()` and `config.trainer.precision == "fp16"` – the loader returns tensors in the correct dtype to avoid an extra `.half()` call later. |
+| `logging.save_interval_steps` | `1000` | The loader tracks the **global step count** (via a counter passed from the trainer) only to know when to flush memory caches; this is a minor hook but not part of the public API. |
+
+---
+
+### 5.  Error‑Handling & Robustness  
+
+| Potential Failure | How the loader protects against it |
+|-------------------|-----------------------------------|
+| **Corrupted binary shard** (truncated file) | Wraps `torch.load()` in a try‑except; if an error occurs the offending shard is skipped and a log entry is written. |
+| **De‑contamination false positive** (over‑aggressive n‑gram filter) | The filter is configurable – the thresholds (`long_ngram_size`, `short_ngram_size`) are exposed via config; the loader logs how many pages were removed and raises a warning if the removal ratio exceeds a threshold (e.g., > 5 %). |
+| **Instruction length > 4K** | After tokenization the loader checks `len(token_ids) > max_context_length`. If so, it performs **dynamic truncation** (keeps the final portion, i.e., keeps the solution more intact) and records the truncation count. |
+| **Out‑of‑memory during batching** | The collate function caps padding to `max_context_length`; however if a single example already exceeds this length, the loader **drops** that example and logs it. |
+| **Deterministic shuffling** | Seeds are taken from `config.seed`; the loader uses `torch.Generator` with that seed to shuffle the order of shards and to random‑access offsets, guaranteeing reproducible ordering across runs. |
+| **Multi‑process data loading race** | When `num_workers > 0`, the loader creates a **worker‑specific random offset generator** (`torch.utils.data.get_worker_info()`) to avoid duplicate shard reads. |
+
+---
+
+### 6.  Summary of the Logical Contract  
+
+- **Input**: None (all configuration comes from `config.yaml`).  
+- **Outputs**: 
+  1. A **temporary memory‑efficient iterable of token IDs** representing the math corpus.  
+  2. An **iterable of tokenized instruction examples** ready for supervised fine‑tuning.  
+  3. **DataLoader instances** (with proper collation, padding, masking) that can be handed directly to any training loop (`SupervisedTrainer`, `GRPOTrainer`).  
+  4. **Helper utilities** (`prepare_prompt`, `verify_decontamination`) for downstream modules.  
+
+All of the above respects the **design constraints** outlined in the plan:  
+
+- **No external data is assumed to exist after preprocessing** – everything lives on disk in sharded binary format.  
+- **Tokenization is a single shared component** (`Tokenizer`) ensuring consistent IDs across pre‑training, SFT, and evaluation.  
+- **Configuration drives every decision** (batch size, max length, language split, de‑contamination thresholds).  
+- **Interfaces stay minimal** – only three public methods (`load_math_corpus`, `load_instruction_data`, `create_dataloader`) are exposed, matching the design’s “Data structures and interfaces” specification.  
+
+With this logical blueprint the actual implementation will simply map each bullet point to concrete Python code while guaranteeing that the flow, data‑type expectations, and dependency chain line up perfectly with the surrounding modules (`trainer.py`, `grpo_trainer.py`, `evaluator.py`, etc.).

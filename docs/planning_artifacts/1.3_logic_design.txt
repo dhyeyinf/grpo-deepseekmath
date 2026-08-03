@@ -1,0 +1,51 @@
+----------------------------------------
+[Required packages]
+- torch>=2.0.0
+- transformers>=4.35.0
+- datasets>=2.14.0
+- sentencepiece>=0.1.99
+- numpy>=1.24.0
+- scipy>=1.10.0
+- safetensors>=0.3.0
+- tqdm>=4.65.0
+- accelerate>=0.24.0
+- wandb>=0.15.0
+
+----------------------------------------
+[Required Other language third-party packages]
+- No third-party dependencies required
+
+----------------------------------------
+[Logic Analysis]
+- ['config.py', 'Config class: centralized configuration management with methods load(), update(), get(). Used by all other modules to access hyperparameters. Key dependencies: none (standalone). Exports dict-like interface for nested configs (model_cfg, data_cfg, train_cfg, eval_cfg).']
+- ['tokenizer.py', 'Tokenizer class: wraps sentencepiece tokenizer for training on DeepSeekMath corpus. Methods: train(corpus_paths), encode(text), decode(ids), vocab_size(). Dependencies: uses sentencepiece.SentencePieceProcessor. Key interface: exports tokenizer instance used by dataset_loader.py and evaluator.py.']
+- ['data_loader.py', 'DatasetLoader class: handles all data loading and preprocessing. Methods: load_math_corpus(), load_instruction_data(), create_dataloader(). Dependencies: imports Tokenizer for encoding, datasets.load_dataset for standard splits, torch.utils.data for DataLoader. Exports PyTorch datasets and tokenized tensors ready for ingestion.']
+- ['model.py', 'PolicyModel class (DeepSeekTransformer): 7B parameter decoder-only transformer. Methods: __init__(config), forward(input_ids, attention_mask), sample(input_ids, num_samples, temperature, top_p). Dependencies: torch.nn modules for attention, linear layers; rotary embeddings from torch. Also exports get_parameters() for optimizer grouping. Key method: load_from_checkpoint(path) for resuming training.']
+- ['reward_model.py', 'RewardModel class: small transformer scoring (question, output) pairs. Methods: __init__(config), forward(question_ids, output1_ids, output2_ids), compute_reward(state). Dependencies: same torch.nn infrastructure as PolicyModel. Exports scalar reward values used by GRPOTrainer.']
+- ['trainer.py', 'SupervisedTrainer class: handles SFT stage. Methods: __init__(model, dataloader, optimizer_scheduler, config), train(), save_checkpoint(). Dependencies: PolicyModel for forward pass, data_loader Dataset. Key method: train_step() computes cross-entropy loss and backpropagates. Uses torch.cuda.amp for mixed precision.']
+- ['grpo_trainer.py', 'GRPOTrainer class: Group Relative Policy Optimization implementation. Methods: __init__(policy_model, reward_model, dataloader, config), train(), sample_group(), compute_advantages(), update_policy(), update_reward_model(). Dependencies: PolicyModel and RewardModel, torch.distributions for sampling. Key algorithm steps: (1) sample G=64 outputs per question, (2) score with RM, (3) normalize, (4) compute advantage as normalized reward, (5) apply clipped surrogate with KL penalty, (6) optimizer step. Implements replay buffer for RM updates.']
+- ['evaluation.py', 'Evaluator class: comprehensive benchmark evaluation. Methods: __init__(model, tokenizer, config), evaluate_cot(dataloader), evaluate_prompts(dataloader), evaluate_tool_integration(dataloader), self_consistency_evaluation() . Dependencies: PolicyModel for inference, tokenizer for detokenization. Exports dict of metrics (gsm8k_acc, math_acc, pass@1, maj@64). Implements few-shot prompting templates per benchmark.']
+- ['main.py', 'Main script: orchestrates entire pipeline. Dependencies: all above modules. Flow: (1) parse args, (2) instantiate Config, (3) build Tokenizer, (4) prepare data via DatasetLoader, (5) initialize PolicyModel, (6) optional SFT via SupervisedTrainer, (7) GRPO via GRPOTrainer, (8) Evaluator for final benchmark. Outputs logs and checkpoints.']
+- ['utils.py', 'Utility functions: set_seed(), get_lr_scheduler(), create_optimizer(), print_params(), write_json(). Dependencies: torch, numpy. Used by trainer.py, grpo_trainer.py, and main.py for common tasks like seed management and scheduler creation. No class definitions.']
+
+----------------------------------------
+[Task list]
+- config.py
+- utils.py
+- tokenizer.py
+- model.py
+- reward_model.py
+- data_loader.py
+- trainer.py
+- grpo_trainer.py
+- evaluation.py
+- main.py
+
+----------------------------------------
+[Full API spec]
+
+
+----------------------------------------
+[Shared Knowledge]
+All modules import from config.py the global Config singleton which holds nested dicts: cfg.model (hidden_size, num_layers, num_heads, vocab_size), cfg.data (path_to_corpus, batch_size, max_length), cfg.train (lr, epochs, warmup_steps, gradient_clipping), cfg.grpo (group_size=64, kl_coeff=0.04, eps=0.2). utils.py provides common functions create_optimizer(model, lr, weight_decay) and get_lr_scheduler(optimizer, warmup_steps, total_steps). Both trainer.py and grpo_trainer.py use utils.set_seed() for reproducibility. The Vocabulary from tokenizer.py is reused across data_loader and evaluation to ensure consistent token IDs.
+

@@ -1,0 +1,254 @@
+# Logic Analysis: `model.py` — PolicyModel (DeepSeekTransformer)
+
+## 1. Purpose & Role in the Pipeline
+
+The `PolicyModel` class (`DeepSeekTransformer`) is the **central neural network architecture** used across all major stages of the DeepSeekMath pipeline:
+- **Pre-training**: Training the base 7B transformer on the mixed corpus.
+- **Supervised Fine-Tuning (SFT)**: Fine-tuning the pre-trained model on 776K instruction examples.
+- **Reinforcement Learning (GRPO)**: Serving as the policy whose parameters are updated via the GRPO objective.
+
+It must be compatible with the `config.yaml` settings and integrate cleanly with `trainer.py`, `grpo_trainer.py`, and `evaluator.py`.
+
+---
+
+## 2. Architectural Requirements (from Paper + Config)
+
+| Component | Requirement (from Paper) | Specification (from `config.yaml`) |
+|----------|---------------------------|------------------------------------|
+| **Model Type** | Decoder-only Transformer | `DeepSeekMath-7B` |
+| **Parameters** | ~7B | `hidden_size=4096`, `num_layers=32`, `num_heads=16` |
+| **Vocabulary Size** | 100K | `vocab_size=100000` |
+| **Context Length** | 4K (pre-training); 1K (GRPO) | `max_context_length=4096` (can truncate during GRPO) |
+| **Positional Encoding** | Rotary Position Embedding (RoPE) | — |
+| **Normalization** | RMSNorm or LayerNorm | `rms_norm_eps=1e-6` |
+| **Initialization** | Standard for DeepSeek | `initializer_range=0.02` |
+
+### Derived Dimensions:
+- **Hidden size per head**: $ \text{hidden\_size} / \text{num\_heads} = 4096 / 16 = 256 $
+- **FFN inner dimension**: Typically $ 4 \times \text{hidden\_size} = 16384 $ (standard for decoder-only transformers like LLaMA)
+- **Total parameters**: Approximated by:
+  $$
+  \text{Params} \approx \underbrace{\text{Layers} \times ((\text{Hidden}^2 \times 4) + (\text{Hidden}^2 \times 2))}_{\text{FFN + Attention}} + \underbrace{\text{Hidden} \times \text{Vocab}}_{\text{Embedding}}
+  $$
+
+For 7B estimate:
+- Embedding (~100000 × 4096 = 409.6M)
+- Transformer layers (32 layers × ~150M ≈ 4.8G) → Total ≈ 5.2G  
+→ Close to 7B range.
+
+---
+
+## 3. Class Interface Mapping
+
+Per the design specification:
+
+```python
+class PolicyModel:
+    def __init__(self, config: Config): ...
+    def forward(self, input_ids: Tensor, attention_mask: Tensor) -> Tensor: ...
+    def sample(self, input_ids: Tensor, num_samples: int, temperature: float, top_p: float) -> List[Tensor]: ...
+    def parameters(self) -> Iterable[Tensor]: ...
+    def to(self, device: str) -> PolicyModel: ...
+    @classmethod
+    def load_from_checkpoint(cls, path: str, config: Config) -> PolicyModel: ...
+```
+
+All these methods will be implemented using PyTorch’s `nn.Module`.
+
+---
+
+## 4. Internal Structure
+
+### A. Submodules
+1. **Token Embedding Layer**
+   - Input: token IDs `[batch_size, seq_len]`
+   - Output: `[batch_size, seq_len, hidden_size]`
+
+2. **Positional Embedding (RoPE)**
+   - Applied to query/key vectors in each attention layer.
+   - No learnable positional embedding needed due to rotary.
+
+3. **Stack of Transformer Blocks**
+   - Each block contains:
+     - Multi-head Self-Attention (MHA)
+     - Feed-Forward Network (FFN)
+     - Layer normalization (RMSNorm) before each sublayer (pre-norm architecture typical in modern LLMs)
+
+4. **Final Normalization**
+   - Applied after the last transformer block.
+
+5. **Output Projection**
+   - Maps final hidden states back to vocabulary logits.
+
+### B. Sample Method
+Implemented via HuggingFace-style generation or manually coded autoregressive decoding loop:
+- Supports sampling (`temperature > 0`) with nucleus filtering (`top_p`).
+- Can generate multiple independent outputs if needed (used in GRPO sampling).
+
+### C. Parameters Method
+Delegates to `torch.nn.Module.parameters()` for optimizer grouping.
+
+### D. Device Handling (`to`)
+Wraps standard PyTorch device transfer logic.
+
+### E. Checkpoint Loading (`load_from_checkpoint`)
+Uses `torch.load` with optional remapping of key names to handle sharded checkpoints or distributed training formats.
+
+---
+
+## 5. Integration with Other Modules
+
+| Module | Interaction |
+|-------|-------------|
+| `config.py` | Reads model dims and training flags |
+| `data_loader.py` | Provides tokenized inputs |
+| `trainer.py` | Calls `.forward()` during SFT and pre-training |
+| `grpo_trainer.py` | Uses `.sample()` and `.forward()` for policy gradients |
+| `evaluator.py` | Invokes `.sample()` for inference |
+| `utils.py` | Optimizer/parameter scheduling may need access to param groups |
+
+---
+
+## 6. Key Design Decisions
+
+| Aspect | Decision | Rationale |
+|--------|----------|-----------|
+| **Pre-norm vs Post-norm** | Pre-norm (LayerNorm applied before sublayers) | More stable training for large-scale models |
+| **FFN Activation** | SwiGLU or GELU | Matches DeepSeek family |
+| **Dropout** | Optional, disabled during eval/inference | Prevents overfitting during RL |
+| **Weight Initialization** | Normal(0, 0.02) | Consistent with config (`initializer_range`) |
+| **Mixed Precision Compatibility** | Native support via `torch.cuda.amp` | Required for efficient training on A100s |
+| **Checkpoint Sharding** | Support loading sharded/tensor-parallel models | Needed for resuming from multi-GPU saves |
+| **Generation Strategy** | Manual loop vs HF Transformers | Full control over GRPO sampling required |
+
+---
+
+## 7. Special Considerations from GRPO Logic
+
+Since `PolicyModel` plays a dual role — standard forward pass during training and sampling during RL — it must:
+- Accept arbitrary-length sequences up to `max_context_length`.
+- Generate variable-length outputs (up to `1024` tokens during GRPO).
+- Expose logits tensor shape: `[batch_or_group, seq_len, vocab_size]`.
+
+Also, during GRPO:
+- Log probabilities (`log_prob`) of generated tokens are computed from model outputs.
+- KL divergence between current policy and reference policy requires storing previous policy outputs or logits.
+→ Therefore, `sample()` should return both token IDs and their corresponding log probs.
+
+This implies enhanced functionality in `sample()`:
+```python
+def sample(self, input_ids, num_samples, temperature, top_p):
+    ...
+    return List[Tensor], List[Tensor]  # returns sampled_ids, sampled_logprobs
+```
+
+---
+
+## 8. Data Structures and Interfaces
+
+### Input Tensors
+| Name | Type | Shape | Description |
+|------|------|-------|-------------|
+| `input_ids` | `LongTensor` | `[batch_size, seq_len]` | Token indices from tokenizer |
+| `attention_mask` | `FloatTensor` | `[batch_size, seq_len]` | Mask for padding tokens |
+
+### Output Tensors
+| Name | Type | Shape | Description |
+|------|------|-------|-------------|
+| `logits` | `FloatTensor` | `[batch_size, seq_len, vocab_size]` | Unnormalized probabilities |
+| `hidden_states` *(optional)* | `FloatTensor` | `[batch_size, seq_len, hidden_size]` | Useful for custom heads or logging |
+
+### Sampler Outputs
+| Name | Type | Description |
+|------|------|-------------|
+| `sampled_ids` | `List[Tensor]` | Each tensor has shape `[seq_len_i]` |
+| `sampled_logprobs` | `List[Tensor]` | Each tensor has same length as corresponding `sampled_ids` |
+
+---
+
+## 9. Dependencies Checklist
+
+| Dependency | Used For |
+|------------|----------|
+| `torch.nn` | Core layers (Linear, Embedding, RMSNorm, etc.) |
+| `torch.Tensor` | Forward/backward operations |
+| `torch.nn.functional` | Activation functions (SwiGLU), softmax, dropout |
+| `torch.distributions` | Sampling utilities (optional) |
+| `math` | Calculating dimensions (head size, etc.) |
+| `typing.Iterable`, `List`, `Tensor` | Type hints |
+| `Config` object | Accessing architectural and runtime parameters |
+| `safetensors` / `torch.save/load` | Checkpoint management |
+
+---
+
+## 10. Pseudocode Sketch
+
+```python
+class PolicyModel(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList([TransformerBlock(...) for _ in range(config.num_layers)])
+        self.norm = RMSNorm(...)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def forward(self, input_ids, attention_mask=None):
+        hidden_states = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, attention_mask)
+        hidden_states = self.norm(hidden_states)
+        logits = self.lm_head(hidden_states)
+        return logits
+
+    def sample(self, input_ids, num_samples, temperature, top_p):
+        ...
+        return sampled_token_sequences, sampled_logprobs
+
+    def parameters(self):
+        return self.parameters()
+
+    def to(self, device):
+        self.to(device)
+        return self
+
+    @classmethod
+    def load_from_checkpoint(cls, path, config):
+        model = cls(config)
+        state_dict = load_sharded_or_single_file(path)
+        model.load_state_dict(state_dict)
+        return model
+```
+
+---
+
+## 11. Validation & Debugging Points
+
+| Stage | Checkpoints | Tests |
+|-------|-------------|-------|
+| Initialization | Check parameter count ≈ 7B | Print total params |
+| Forward Pass | Input/output shapes match expectations | Run dummy batch |
+| Sampling | Output tokens within vocab range | Verify top-p filtering behavior |
+| Log Probs | Match computed manually | Cross-check with HF transformers |
+| Loading | Correct restoration from `.pt/.safetensors` | Reload and verify identical logits |
+| GRPO Integration | Sample method returns proper logprobs | Confirm alignment with `grpo_trainer.py` |
+
+---
+
+## 12. Summary Table of Configuration Mappings
+
+| Config Field | PolicyModel Usage |
+|--------------|--------------------|
+| `model.hidden_size` | Size of hidden layers |
+| `model.num_layers` | Number of transformer blocks |
+| `model.num_attention_heads` | Number of attention heads |
+| `model.vocab_size` | Size of embedding/output projection |
+| `model.max_context_length` | Max input/output sequence length |
+| `model.rms_norm_eps` | Epsilon value in normalization |
+| `model.initializer_range` | Weight init std |
+| `grpo.group_size` | Used in sampling loop |
+| `grpo.max_context_length` | Truncation limit in GRPO phase |
+
+--- 
+
+Let me know when you're ready to proceed with actual implementation steps or next-module analysis.

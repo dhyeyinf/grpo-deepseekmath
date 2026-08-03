@@ -1,0 +1,154 @@
+----------------------------------------
+[Implementation approach]
+We will build a self‑contained pipeline using PyTorch 2.x, 🤗 Transformers, the `datasets` and `tokenizers` libraries, and a lightweight custom implementation of Group Relative Policy Optimization (GRPO). The system is organized into five logical layers: (1) Data ingestion & tokenisation, (2) Base model pre‑training, (3) Supervised fine‑tuning (SFT), (4) Reinforcement learning with GRPO, and (5) Comprehensive evaluation. All modules expose clear APIs and can be swapped (e.g., different model back‑bones) while keeping the overall flow simple and reproducible.
+
+----------------------------------------
+[File list]
+- main.py
+- config.py
+- tokenizer.py
+- data_loader.py
+- model.py
+- trainer.py
+- grpo_trainer.py
+- evaluator.py
+- utils.py
+
+----------------------------------------
+[Data structures and interfaces]
+classDiagram
+    class Config {
+        +__init__(self, **kwargs)
+        +update(self, **kwargs) -> None
+        +get(self, key, default) -> Any
+    }
+    class Tokenizer {
+        +__init__(self, vocab_size: int)
+        +train(self, corpus_path: str) -> None
+        +encode(self, text: str) -> List[int]
+        +decode(self, ids: List[int]) -> str
+        +vocab_size(self) -> int
+    }
+    class PolicyModel {
+        +__init__(self, config: Config)
+        +forward(self, input_ids: Tensor, attention_mask: Tensor) -> Tensor
+        +sample(
+            self,
+            input_ids: Tensor,
+            num_samples: int,
+            temperature: float,
+            top_p: float
+        ) -> List[Tensor>  # list of generated token sequences
+        +parameters(self) -> Iterable[Tensor>
+        +to(self, device: str) -> PolicyModel
+    }
+    class RewardModel {
+        +__init__(self, config: Config)
+        +forward(self, question_ids: Tensor, output1_ids: Tensor, output2_ids: Tensor) -> Tensor
+        +parameters(self) -> Iterable[Tensor>
+        +to(self, device: str) -> RewardModel
+    }
+    class DatasetLoader {
+        +__init__(self, config: Config, tokenizer: Tokenizer)
+        +load_math_corpus(self) -> List[List[int]]  # pre‑tokenised DeepSeekMath shards
+        +load_instruction_data(self, tasks: List[str]) -> List[Dict[str, Any]]  # prompts + solutions
+    }
+    class SupervisedTrainer {
+        +__init__(self, model: PolicyModel, dataloader: DataLoader, optimizer: Optimizer, config: Config)
+        +train(self) -> None
+        +save_checkpoint(self, path: str) -> None
+    }
+    class GRPOTrainer {
+        +__init__(
+            self,
+            policy_model: PolicyModel,
+            reward_model: RewardModel,
+            dataloader: DataLoader,
+            config: Config
+        )
+        +train(self) -> None
+        +update_reward_model(self, replay_buffer: List[Dict]) -> None
+        +compute_advantages(self, rewards_per_group: List[float]) -> List[float]
+    }
+    class Evaluator {
+        +__init__(self, model: PolicyModel, tokenizer: Tokenizer, config: Config)
+        +evaluate_cot(self, dataset: List[Dict]) -> Dict[str, float]
+        +evaluate_pot(self, dataset: List[Dict]) -> Dict[str, float]
+        +evaluate_tool(self, dataset: List[Dict]) -> Dict[str, float]
+        +self_consistency(self, prompt: str, num_samples: int) -> bool
+    }
+    class Main {
+        +__init__(self, config_path: str)
+        +run(self) -> None
+    }
+    Main --> Config
+    Main --> Tokenizer
+    Main --> DatasetLoader
+    Main --> PolicyModel
+    Main --> RewardModel
+    Main --> SupervisedTrainer
+    Main --> GRPOTrainer
+    Main --> Evaluator
+    PolicyModel ..> SupervisedTrainer
+    PolicyModel ..> GRPOTrainer
+    RewardModel ..> GRPOTrainer
+    DatasetLoader ..> DataLoader
+    DataLoader .> DatasetLoader
+
+
+----------------------------------------
+[Program call flow]
+sequenceDiagram
+    participant C as Config
+    participant Tok as Tokenizer
+    participant DL as DatasetLoader
+    participant PM as PolicyModel
+    participant RM as RewardModel
+    participant ST as SupervisedTrainer
+    participant GRPO as GRPOTrainer
+    participant EV as Evaluator
+    participant M as Main
+
+    M->>C: load config
+    M->>Tok: train tokenizer(corpus_path)
+    M->>DL: load_math_corpus()
+    DL-->>M: math_shards
+    M->>DL: load_instruction_data(['GSM8K','MATH',... ])
+    DL-->>M: instruction_dataset
+    M->>PM: PolicyModel(config)
+    M->>ST: SupervisedTrainer(PM, DataLoader(instruction_dataset), optimizer, config)
+    ST->>PM: forward(batch)
+    PM-->>ST: loss
+    ST-->>M: training complete
+    M->>RM: RewardModel(config)
+    M->>GRPO: GRPOTrainer(PM, RM, DataLoader(instruction_dataset), config)
+    loop each training epoch
+        GRPO->>PM: sample G=64 outputs per question
+        PM-->>GRPO: raw token lists
+        GRPO->>RM: compute rewards per output
+        RM-->>GRPO: raw scores
+        GRPO->>GRPO: normalize rewards (mean/std)
+        GRPO->>GRPO: compute advantages
+        GRPO->>PM: policy loss + KL penalty
+        PM-->>GRPO: updated policy weights
+        GRPO->>GRPO: update replay buffer (10% old)
+        GRPO->>RM: fine‑tune reward_model(replay_buffer)
+    end
+    GRPO-->>M: RL complete
+    M->>EV: Evaluator(PM, Tok, config)
+    EV->>PM: forward for COT
+    PM-->>EV: predictions
+    EV-->>M: COT metrics
+    EV->>PM: forward for PoT
+    PM-->>EV: predictions
+    EV-->>M: PoT metrics
+    EV->>PM: generate code & execute
+    PM-->>EV: tool results
+    EV-->>M: tool metrics
+    M->>M: log & save final checkpoint
+
+
+----------------------------------------
+[Anything UNCLEAR]
+The exact composition of the instruction‑tuning dataset (prompt templates, number of shots, handling of Chinese vs. English examples) and the precise reward‑model training protocol (pairwise vs. pointwise, how preference labels are derived) need clarification to ensure full reproducibility.
+

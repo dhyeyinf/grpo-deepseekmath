@@ -1,0 +1,346 @@
+## 1.  High‑level Roadmap
+
+| Stage | Goal | Key Deliverables |
+|-------|------|------------------|
+| **1. Data Pipeline** | Build the 120 B‑token “DeepSeekMath” corpus from Common Crawl (CC) | 1. CC ingestion & deduplication  <br>2. FastText classifier (seeded by OpenWebMath)  <br>3. Iterative refinement (4 rounds)  <br>4. De‑contamination against benchmark data |
+| **2. Base Model Pre‑training** | Train a 7 B‑parameter transformer from scratch on the mixed corpus (math + code + natural language) | 1. Model architecture (DeepSeek‑style)  <br>2. Training hyper‑parameters (optimizer, LR schedule, batch size, context length)  <br>3. Checkpointing & logging |
+| **3. Instruction Tuning (SFT)** | Fine‑tune the base model on a curated instruction set (CoT, PoT, tool‑integrated) | 1. Dataset construction (≈ 776 K examples)  <br>2. Prompt formatting  <br>3. Training hyper‑parameters (learning rate, batch size, steps) |
+| **4. Reinforcement Learning (GRPO)** | Further improve the instruction‑tuned model using Group Relative Policy Optimization | 1. Reward model training (pairwise preference)  <br>2. GRPO algorithm implementation (group sampling, advantage estimation, KL regularisation)  <br>3. Hyper‑parameters (group size, learning rates, KL coeff, max length) |
+| **5. Evaluation** | Quantitatively assess all stages on the same benchmarks | 1. Benchmarks (GSM8K, MATH, CMATH, etc.)  <br>2. Prompting protocol (few‑shot CoT, PoT, tool‑integrated)  <br>3. Metrics (accuracy, Pass@K, Maj@K, self‑consistency)  <br>4. Reproducibility checks (seed, random‑state) |
+
+---
+
+## 2.  Detailed Methodology
+
+### 2.1  Data Collection & Decontamination
+
+| Step | Description | Implementation Notes |
+|------|-------------|----------------------|
+| **2.1.1  CC Ingestion** | Download the latest Common Crawl snapshot (e.g., `CC-MAIN-2023-xx`). | Use `cc-mirror` or `wget` + `warc` tools. Store raw WARC files locally or in S3. |
+| **2.1.2  URL‑based Deduplication** | Remove duplicate URLs (exact match). | Keep the first occurrence; discard others. |
+| **2.1.3  Near‑Deduplication** | Remove near‑duplicate pages (e.g., using SimHash or MinHash). | Use `datasketch` or `simhash` library; threshold ~0.9 similarity. |
+| **2.1.4  FastText Classifier (Iteration 1)** | Train a binary classifier to detect math‑related pages. | 500 k positive examples from OpenWebMath; 500 k negative examples from random CC pages.  <br>FastText params: dim = 256, lr = 0.1, epoch = 3, word n‑gram = 3, min word freq = 3. |
+| **2.1.5  Scoring & Filtering** | Score all pages; keep top‑N tokens (40 B for first iteration). | Sort by probability; accumulate tokens until target reached. |
+| **2.1.6  Iterative Refinement (Iterations 2–4)** | 1) Identify domains with >10 % recall. 2) Manually annotate math‑related URLs. 3) Add uncollected pages to seed. 4) Retrain FastText. 5) Re‑score & filter. | After 4 iterations, stop when > 98 % of data already collected. |
+| **2.1.7  Decontamination** | Remove any text overlapping with evaluation benchmarks. | 1) Build a 10‑gram index of all benchmark passages. 2) For each page, if any 10‑gram matches, discard. 3) For shorter passages (< 10 grams), use 3‑gram exact match. |
+| **2.1.8  Tokenization** | Tokenize with the same tokenizer used for training (vocab = 100 K). | Use SentencePiece or GPT‑2 BPE; ensure consistent vocab. |
+| **2.1.9  Final Corpus** | 120.2 B tokens (≈ 35.5 M pages). | Store as sharded binary files (e.g., `*.bin`) for efficient streaming. |
+
+**Unclear / Decision Points**
+
+- Exact CC snapshot version (2023‑xx) – choose the most recent at the time of reproduction.
+- Near‑deduplication threshold – 0.9 is a guess; may need tuning.
+- Tokenizer – the paper mentions a 100 K vocab; confirm whether it’s SentencePiece or GPT‑2 BPE.
+
+---
+
+### 2.2  Base Model Pre‑training
+
+| Component | Details |
+|-----------|---------|
+| **Architecture** | DeepSeek‑style transformer (7 B params).  <br>Layers: 32, hidden dim = 4096, FFN dim = 16384, 16 heads.  <br>Positional encoding: rotary.  <br>LayerNorm: post‑attention. |
+| **Training Data Mix** | 56 % DeepSeekMath (120 B), 4 % AlgebraicStack, 10 % arXiv, 20 % GitHub code, 10 % natural language (English+Chinese).  <br>Shuffle across shards. |
+| **Optimizer** | AdamW (β1 = 0.9, β2 = 0.95, weight_decay = 0.1). |
+| **Learning‑rate schedule** | Warmup 2 k steps to peak 4.2 e‑4.  <br>Decay to 31.6 % after 80 % of training, then to 10 % after 90 %. |
+| **Batching** | 10 M tokens per batch, 4 K context length.  <br>Gradient accumulation to reach effective batch size (e.g., 32 M tokens). |
+| **Training Steps** | 500 B tokens total → ≈ 50 k steps (depends on batch size). |
+| **Checkpointing** | Save every 1 k steps; keep best‑by‑validation (e.g., GSM8K). |
+| **Hardware** | 8–16 A100 GPUs (40 GB) or equivalent; mixed‑precision (FP16). |
+| **Logging** | TensorBoard / Weights & Biases: loss, perplexity, token throughput. |
+
+**Unclear / Decision Points**
+
+- Exact layer count and hidden size – inferred from “7 B” but not explicitly stated.
+- Whether to use gradient checkpointing – likely needed for 7 B on 40 GB GPUs.
+- Validation set for checkpoint selection – GSM8K or a held‑out math subset.
+
+---
+
+### 2.3  Instruction Tuning (SFT)
+
+| Item | Detail |
+|------|--------|
+| **Dataset** | 776 K examples: <br>• English: GSM8K, MATH, MathInstruct, Lila‑OOD (CoT/PoT). <br>• Chinese: 76 sub‑topics (linear equations, etc.) with CoT & tool‑integrated solutions. |
+| **Prompt Format** | `User: <question>\nAssistant:`  <br>For tool‑integrated: include `Python code` block and `Result:`. |
+| **Tokenization** | Same tokenizer; max context 4 K.  <br>Truncate or pad as needed. |
+| **Training Hyper‑parameters** | 500 steps, batch size 256, learning rate 5 e‑5, AdamW (β1 = 0.9, β2 = 0.95).  <br>Use gradient accumulation if memory limited. |
+| **Loss** | Cross‑entropy over target tokens. |
+| **Evaluation** | After each epoch, run few‑shot CoT on GSM8K, MATH, CMATH, etc. |
+| **Checkpoint** | Keep best‑by‑GSM8K accuracy. |
+
+**Unclear / Decision Points**
+
+- Exact prompt templates for each dataset (e.g., how many shots, formatting).  
+- Whether to use temperature sampling during SFT (likely not).  
+- Whether to freeze lower layers (not mentioned).
+
+---
+
+### 2.4  Reinforcement Learning (GRPO)
+
+#### 2.4.1  Reward Model
+
+| Step | Description |
+|------|-------------|
+| **Data** | Pairwise preference data from instruction‑tuned model outputs.  <br>Generate two outputs per question (e.g., top‑k sampling).  <br>Label higher‑quality output as preferred. |
+| **Model** | Small transformer (e.g., 12 L, 768 hidden) trained to predict preference.  <br>Input: concatenated `(question + output1 + output2)`.  <br>Output: scalar preference score. |
+| **Loss** | Binary cross‑entropy or pairwise ranking loss. |
+| **Training** | AdamW, lr = 2 e‑5, batch size 32, 10 k steps. |
+| **Evaluation** | Accuracy on held‑out preference pairs. |
+
+#### 2.4.2  GRPO Algorithm
+
+| Component | Implementation |
+|-----------|----------------|
+| **Sampling** | For each question in batch, sample `G=64` outputs from current policy (`π_old`).  <br>Use nucleus sampling (`p=0.95`) or top‑k (`k=200`). |
+| **Reward** | Compute reward `r_i` for each output using reward model.  <br>Normalize within group: `\tilde{r}_i = (r_i - mean)/std`. |
+| **Advantage** | For outcome supervision: `A_{i,t} = \tilde{r}_i` for all tokens.  <br>For process supervision: compute step‑wise rewards and sum from token `t` to end. |
+| **KL Regularisation** | Compute KL between current policy and reference policy (`π_ref`) using unbiased estimator.  <br>Coefficient `β = 0.04`. |
+| **Objective** | As in Eq. (3) of the paper.  <br>Clip ratio with `ε = 0.2` (typical PPO value). |
+| **Update** | One policy update per batch (no value network).  <br>Optimizer: AdamW, lr = 1 e‑6. |
+| **Iteration** | Repeat for `I` iterations (e.g., 2).  <br>After each iteration, update reward model with new data (replay buffer 10 % old). |
+| **Batch Size** | 1024 questions per batch.  <br>Max length 1024 tokens. |
+| **Hardware** | 8 A100 GPUs; mixed‑precision. |
+
+#### 2.4.3  Hyper‑parameters Summary
+
+| Hyper‑parameter | Value | Notes |
+|-----------------|-------|-------|
+| `G` (group size) | 64 | Trade‑off: larger → better baseline, more compute. |
+| `ε` (clip) | 0.2 | Standard PPO value. |
+| `β` (KL coeff) | 0.04 | As per paper. |
+| `lr_policy` | 1 e‑6 | Very small to avoid large policy jumps. |
+| `lr_reward` | 2 e‑5 | Reward model training. |
+| `max_len` | 1024 | Output truncation. |
+| `batch_q` | 1024 | Number of questions per batch. |
+| `steps_per_iter` | 1 | One policy update per batch. |
+| `iterations` | 2 | Two rounds of iterative RL. |
+
+**Unclear / Decision Points**
+
+- Exact sampling strategy (temperature, top‑k, nucleus).  
+- Whether to use process supervision or outcome supervision (paper uses both; we can start with outcome).  
+- How to compute KL estimator efficiently (use `torch.distributions.Categorical`).  
+- Whether to use gradient clipping.
+
+---
+
+## 3.  Experimental Settings
+
+### 3.1  Datasets
+
+| Benchmark | Language | Size | Source | Notes |
+|-----------|----------|------|--------|-------|
+| GSM8K | English | 8 k | OpenAI | 5‑shot CoT |
+| MATH | English | 12 k | OpenAI | 5‑shot CoT |
+| CMATH | Chinese | 5 k | Wei et al. | 5‑shot CoT |
+| MGSM‑zh | Chinese | 5 k | Wei et al. | 5‑shot CoT |
+| OCW | English | 1 k | Minerva | 5‑shot CoT |
+| SAT | English | 1 k | LLM‑bench | 5‑shot CoT |
+| MMLU‑STEM | English | 57 k | MMLU | 5‑shot CoT |
+| Gaokao‑MathCloze | Chinese | 1 k | AGIEval | 5‑shot CoT |
+| Gaokao‑MathQA | Chinese | 1 k | AGIEval | 5‑shot CoT |
+| HumanEval | Code | 164 | OpenAI | Zero‑shot |
+| MBPP | Code | 1 k | MBPP | Few‑shot |
+
+**Evaluation Protocol**
+
+- **Few‑shot CoT**: 5‑shot examples + test prompt.  
+- **Tool‑integrated**: Provide Python code block + `Result:` token.  
+- **Self‑consistency**: Sample 64 completions, majority vote.  
+- **Pass@K**: For code benchmarks, run generated code and check correctness.  
+- **Maj@K**: For math benchmarks, majority vote over K samples.  
+
+**Metrics**
+
+| Metric | Definition |
+|--------|------------|
+| Accuracy | % of correct answers (exact match). |
+| Pass@K | % of problems solved correctly in at least one of K samples. |
+| Maj@K | % of problems where majority of K samples are correct. |
+| Self‑Consistency | Accuracy after majority voting over 64 samples. |
+
+### 3.2  Hardware & Software
+
+| Component | Specification |
+|-----------|---------------|
+| GPUs | 8×A100‑40GB (or equivalent) |
+| CPU | 64‑core |
+| RAM | 512 GB |
+| Storage | 10 TB SSD (for CC data) |
+| Framework | PyTorch 2.0 (or JAX if preferred) |
+| Tokenizer | SentencePiece (BPE, 100 K vocab) |
+| Training Library | HAI‑LLM (or custom implementation) |
+| RL Library | Custom GRPO implementation (based on PPO code) |
+| Logging | Weights & Biases or TensorBoard |
+| Checkpointing | 10 GB per checkpoint (use sharded checkpoints) |
+
+---
+
+## 4.  Step‑by‑Step Implementation Plan
+
+### 4.1  Data Pipeline
+
+1. **Download CC**  
+   - Use `cc-mirror` to fetch the latest snapshot.  
+   - Store WARC files in a dedicated bucket.
+
+2. **Extract & Deduplicate**  
+   - Parse WARC → HTML → text.  
+   - Remove duplicate URLs.  
+   - Apply near‑deduplication (SimHash).  
+   - Keep only pages with > 200 tokens.
+
+3. **FastText Classifier**  
+   - Prepare positive (OpenWebMath) and negative (random CC) sets.  
+   - Train FastText (3 epochs).  
+   - Save model.
+
+4. **Scoring & Filtering**  
+   - Score all pages.  
+   - Accumulate tokens until 40 B.  
+   - Store filtered pages.
+
+5. **Iterative Refinement**  
+   - Identify domains with > 10 % recall.  
+   - Manually annotate math URLs.  
+   - Add to seed, retrain FastText.  
+   - Repeat until 120 B tokens.
+
+6. **Decontamination**  
+   - Build 10‑gram index of all benchmark passages.  
+   - Scan pages; discard any match.  
+   - For short passages, use 3‑gram exact match.
+
+7. **Tokenization**  
+   - Train SentencePiece on the final corpus.  
+   - Save vocab.  
+   - Convert pages to token IDs; shard into binary files.
+
+### 4.2  Base Model Pre‑training
+
+1. **Model Definition**  
+   - Implement DeepSeek‑style transformer (32 layers, 4096 hidden, 16 heads).  
+   - Rotary positional embeddings.  
+   - LayerNorm after attention & FFN.
+
+2. **Data Loader**  
+   - Create a `Dataset` that reads sharded token files.  
+   - Mix data according to percentages.  
+   - Use `torch.utils.data.DataLoader` with `num_workers=16`.
+
+3. **Training Loop**  
+   - AdamW optimizer.  
+   - LR scheduler with warmup + decay.  
+   - Gradient accumulation to reach 10 M tokens per step.  
+   - Mixed precision (`torch.cuda.amp`).  
+   - Log loss, perplexity, throughput.
+
+4. **Checkpointing**  
+   - Save every 1 k steps.  
+   - Keep best checkpoint based on GSM8K accuracy.
+
+### 4.3  Instruction Tuning
+
+1. **Dataset Construction**  
+   - Parse each source (GSM8K, MATH, etc.) into `(prompt, solution)` pairs.  
+   - For tool‑integrated, wrap solution in `Python` block + `Result:`.  
+   - Shuffle and split into train/val.
+
+2. **Prompt Formatting**  
+   - Example:  
+     ```
+     User: <question>
+     Assistant:
+     ```
+   - For tool‑integrated:  
+     ```
+     Assistant: 
+     ```python
+     <code>
+     ```
+     Result: <output>
+     ```
+
+3. **Training Loop**  
+   - Batch size 256, lr 5e‑5.  
+   - 500 steps (or until convergence).  
+   - Use cross‑entropy loss.  
+   - Validate on GSM8K after each epoch.
+
+### 4.4  Reinforcement Learning (GRPO)
+
+1. **Reward Model**  
+   - Build a small transformer (12 layers, 768 hidden).  
+   - Input: concatenated `(question + output1 + output2)`.  
+   - Output: scalar preference.  
+   - Train on pairwise data (label 1 if output1 > output2).  
+   - Loss: binary cross‑entropy.
+
+2. **GRPO Training Loop**  
+   - For each batch of 1024 questions:  
+     a. Sample 64 outputs per question from current policy (`π_old`).  
+     b. Compute rewards via reward model.  
+     c. Normalize rewards within group.  
+     d. Compute advantage per token (outcome supervision).  
+     e. Compute KL penalty vs reference policy.  
+     f. Compute clipped surrogate loss.  
+     g. Backpropagate and update policy (`lr=1e‑6`).  
+   - After each iteration, update reward model with new data (replay buffer).  
+   - Repeat for 2 iterations.
+
+3. **Evaluation**  
+   - After each RL iteration, evaluate on all benchmarks.  
+   - Record accuracy, Pass@K, Maj@K, self‑consistency.
+
+### 4.5  Evaluation Scripts
+
+- **Math Benchmarks**:  
+  - Load test set.  
+  - For each problem, generate 5‑shot CoT prompt.  
+  - Sample 64 completions (temperature 0.7).  
+  - Majority vote → accuracy.  
+  - Self‑consistency: majority vote over 64 samples.
+
+- **Tool‑Integrated**:  
+  - Generate Python code.  
+  - Execute in sandbox (e.g., `exec` with restricted globals).  
+  - Capture output; compare to ground truth.
+
+- **Code Benchmarks**:  
+  - Run generated code; check correctness via unit tests.  
+  - Compute Pass@K.
+
+- **Formal Math**:  
+  - Use miniF2F pipeline: generate Isabelle proof, run Sledgehammer.  
+  - Compute success rate.
+
+---
+
+## 5.  Potential Pitfalls & Mitigation
+
+| Issue | Mitigation |
+|-------|------------|
+| **CC data volume** | Use distributed storage; stream data to avoid RAM overflow. |
+| **FastText overfitting** | Validate on held‑out math pages; adjust negative sampling. |
+| **Tokenization mismatch** | Re‑use same SentencePiece model across all stages. |
+| **RL instability** | Start with small group size (32) and gradually increase; monitor KL divergence. |
+| **Reward model bias** | Use diverse preference pairs; include negative examples. |
+| **Hardware constraints** | Employ gradient checkpointing; use mixed precision. |
+| **Evaluation reproducibility** | Fix random seeds; log all hyper‑parameters. |
+
+---
+
+## 6.  Summary Checklist
+
+1. [ ] Download & preprocess Common Crawl → 120 B math tokens.  
+2. [ ] Train 7 B transformer on mixed corpus.  
+3. [ ] Fine‑tune on 776 K instruction examples.  
+4. [ ] Train reward model on pairwise preferences.  
+5. [ ] Implement GRPO (group sampling, advantage, KL).  
+6. [ ] Run RL for 2 iterations.  
+7. [ ] Evaluate on all benchmarks (accuracy, Pass@K, Maj@K, self‑consistency).  
+8. [ ] Log, checkpoint, and document all hyper‑parameters.  
+9. [ ] Verify reproducibility (seed, environment).  
+
+With this plan, you have a concrete, step‑by‑step blueprint to implement the entire DeepSeekMath pipeline from scratch, even without the authors’ code. Happy reproducing!

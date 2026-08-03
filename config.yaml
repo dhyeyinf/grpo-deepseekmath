@@ -1,0 +1,318 @@
+## config.yaml
+# =============================================================================
+# DeepSeekMath Reproduction Configuration
+# Extracted from the paper: "DeepSeekMath: Pushing the Limits of Mathematical
+# Reasoning in Open Language Models"
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Model
+# -----------------------------------------------------------------------------
+model:
+  name: "DeepSeekMath-7B"
+  base_checkpoint: "DeepSeek-Coder-Base-v1.5-7B"
+  hidden_size: 4096           # inferred from 7B architecture
+  num_layers: 32              # inferred from 7B architecture
+  num_attention_heads: 16     # inferred from 7B architecture
+  vocab_size: 100000          # explicitly stated (100K vocab)
+  max_context_length: 4096    # 4K context length
+  initializer_range: 0.02     # standard for DeepSeek
+  rms_norm_eps: 1e-6          # standard DeepSeek config
+
+# -----------------------------------------------------------------------------
+# Tokenizer
+# -----------------------------------------------------------------------------
+tokenizer:
+  type: "sentencepiece"
+  model_type: "BPE"
+  vocab_size: 100000
+  byte_fallback: true
+  add_bos: false
+  add_eos: false
+  model_path: "./tokenizer/spm.model"
+
+# -----------------------------------------------------------------------------
+# Data
+# -----------------------------------------------------------------------------
+data:
+  # --- Pre-training corpus ---
+  corpus:
+    total_tokens: 120200000000   # 120.2B tokens
+    num_web_pages: 35500000      # 35.5M math web pages
+    data_distribution:
+      deepseekmath: 0.56
+      algebraicstack: 0.04
+      arxiv: 0.10
+      github_code: 0.20
+      natural_language: 0.10
+    languages: ["en", "zh"]
+
+  # --- Common Crawl processing ---
+  common_crawl:
+    dedup_method: "url_and_near_dedup"
+    dedup_threshold: 0.9          # near-dedup similarity threshold
+    total_html_pages_after_dedup: 40000000000  # 40B HTML pages
+    iterations: 4
+    first_iteration_tokens_kept: 40000000000  # 40B tokens
+    domain_recall_threshold: 0.10  # 10% of pages collected in a domain
+
+  # --- FastText classifier (seeded by OpenWebMath) ---
+  fasttext_classifier:
+    dim: 256
+    lr: 0.1
+    word_ngram_max_len: 3
+    min_word_count: 3
+    epochs: 3
+    num_positive_examples: 500000
+    num_negative_examples: 500000
+    positive_source: "OpenWebMath"
+    negative_source: "random_common_crawl"
+
+  # --- Decontamination ---
+  decontamination:
+    method: "exact_ngram_matching"
+    long_ngram_size: 10           # for benchmark texts >= 10 grams
+    short_ngram_size: 3           # for benchmark texts < 10 grams but >= 3 grams
+    benchmark_sources:
+      - "GSM8K"
+      - "MATH"
+      - "CMATH"
+      - "AGIEval"
+
+  # --- Instruction tuning (SFT) ---
+  sft:
+    total_examples: 776000        # 776K training examples
+    max_context_length: 4096      # 4K tokens
+    tasks:
+      english:
+        - "GSM8K"
+        - "MATH"
+        - "MathInstruct"
+        - "Lila-OOD"
+      chinese:
+        - "K-12_math_76_subtopics"
+    formats:
+      - "chain_of_thought"
+      - "program_of_thought"
+      - "tool_integrated_reasoning"
+
+  # --- GRPO training data ---
+  grpo:
+    source: "SFT instruction data (CoT format)"
+    tasks:
+      - "GSM8K"
+      - "MATH"
+    num_questions: 144000         # ~144K questions
+    question_split: "subset of SFT data"
+
+# -----------------------------------------------------------------------------
+# Training — Base Pre-training (500B tokens)
+# -----------------------------------------------------------------------------
+base_pretraining:
+  total_tokens: 500000000000     # 500B tokens
+  batch_size_tokens: 10000000     # 10M tokens per batch
+  max_context_length: 4096
+  optimizer:
+    type: "AdamW"
+    beta1: 0.9
+    beta2: 0.95
+    weight_decay: 0.1
+  learning_rate:
+    max_lr: 4.2e-4
+    schedule: "multi_step"
+    warmup_steps: 2000
+    decay_schedule:
+      - stage: "80_percent"
+        lr_ratio: 0.316           # 31.6% of peak
+      - stage: "90_percent"
+        lr_ratio: 0.10            # 10% of peak
+  precision: "fp16"
+  gradient_clipping: 1.0          # standard; not explicitly stated in paper
+  gradient_accumulation_steps: 1  # effective batch = batch_size_tokens
+  checkpoint_interval_steps: 1000
+  seed: 42
+
+# -----------------------------------------------------------------------------
+# Training — Quality Policy (1.3B model, for corpus validation experiments)
+# -----------------------------------------------------------------------------
+quality_policy:
+  total_tokens: 150000000000     # 150B tokens
+  model_size: "1.3B"
+  batch_size_tokens: 4000000      # 4M tokens per batch
+  max_context_length: 4096
+  optimizer:
+    type: "AdamW"
+    beta1: 0.9
+    beta2: 0.95
+    weight_decay: 0.1
+  learning_rate:
+    max_lr: 5.3e-4
+    schedule: "multi_step"
+    warmup_steps: 2000
+    decay_schedule:
+      - stage: "80_percent"
+        lr_ratio: 0.316
+      - stage: "90_percent"
+        lr_ratio: 0.10
+  precision: "fp16"
+  seed: 42
+
+# -----------------------------------------------------------------------------
+# Training — Supervised Fine-Tuning (SFT)
+# -----------------------------------------------------------------------------
+sft:
+  num_steps: 500
+  batch_size: 256                 # number of examples per batch
+  learning_rate: 5e-5
+  lr_schedule: "constant"
+  optimizer:
+    type: "AdamW"
+    beta1: 0.9
+    beta2: 0.95
+    weight_decay: 0.1
+  max_context_length: 4096
+  precision: "fp16"
+  seed: 42
+
+# -----------------------------------------------------------------------------
+# Training — Reinforcement Learning (GRPO)
+# -----------------------------------------------------------------------------
+grpo:
+  # Policy model
+  policy:
+    learning_rate: 1e-6
+    optimizer:
+      type: "AdamW"
+      beta1: 0.9
+      beta2: 0.95
+      weight_decay: 0.1
+    max_context_length: 1024      # max output length
+    precision: "fp16"
+
+  # Reward model
+  reward_model:
+    learning_rate: 2e-5
+    optimizer:
+      type: "AdamW"
+      beta1: 0.9
+      beta2: 0.95
+      weight_decay: 0.1
+    pretrained_from: "DeepSeekMath-Base-7B"
+    precision: "fp16"
+
+  # GRPO hyperparameters
+  group_size: 64                  # G = 64 samples per question
+  kl_coefficient: 0.04            # β in the paper
+  clip_epsilon: 0.2               # ε for clipped surrogate (standard PPO value)
+  reward_normalization: "group"   # normalize by group mean and std
+  advantage_type: "outcome"       # outcome supervision (normalized reward at last token)
+  # process_supervision is also explored but not default
+  updates_per_batch: 1            # single update per exploration stage
+  replay_buffer_ratio: 0.10       # 10% historical data for RM retraining
+  num_iterations: 2               # two rounds of iterative RL
+  seed: 42
+
+# -----------------------------------------------------------------------------
+# Evaluation
+# -----------------------------------------------------------------------------
+evaluation:
+  benchmarks:
+    english:
+      - name: "GSM8K"
+        type: "quantitative_reasoning"
+        num_shots: 5
+        tool_use: false
+      - name: "MATH"
+        type: "competition_level"
+        num_shots: 5
+        tool_use: false
+      - name: "MATH"
+        type: "competition_level"
+        num_shots: 5
+        tool_use: true
+        method: "program_of_thought"
+      - name: "OCW"
+        type: "college_level"
+        num_shots: 5
+        tool_use: false
+      - name: "SAT"
+        type: "multiple_choice"
+        num_shots: 5
+        tool_use: false
+      - name: "MMLU-STEM"
+        type: "multiple_choice"
+        num_shots: 5
+        tool_use: false
+    chinese:
+      - name: "MGSM-zh"
+        type: "quantitative_reasoning"
+        num_shots: 5
+        tool_use: false
+      - name: "CMATH"
+        type: "quantitative_reasoning"
+        num_shots: 5
+        tool_use: false
+      - name: "Gaokao-MathCloze"
+        type: "multiple_choice"
+        num_shots: 5
+        tool_use: false
+      - name: "Gaokao-MathQA"
+        type: "multiple_choice"
+        num_shots: 5
+        tool_use: false
+    code:
+      - name: "HumanEval"
+        num_shots: 0               # zero-shot
+      - name: "MBPP"
+        num_shots: 5                # few-shot
+    formal_math:
+      - name: "miniF2F-valid"
+        proof_assistant: "Isabelle"
+        method: "informal_to_formal"
+      - name: "miniF2F-test"
+        proof_assistant: "Isabelle"
+        method: "informal_to_formal"
+
+  # Self-consistency settings
+  self_consistency:
+    num_samples: 64
+    temperature: 0.7
+    aggregation: "majority_vote"
+
+  # Pass@K and Maj@K settings
+  pass_at_k:
+    k_values: [1, 10, 100]
+  maj_at_k:
+    k_values: [1, 10, 64]
+
+  # Prompting protocol
+  prompting:
+    chain_of_thought: "few_shot"
+    program_of_thought: "few_shot"
+    tool_integrated: "few_shot"
+
+# -----------------------------------------------------------------------------
+# Hardware & Infrastructure
+# -----------------------------------------------------------------------------
+hardware:
+  base_pretraining:
+    gpus: "8-16 A100-40GB"
+    precision: "fp16"
+    gradient_checkpointing: true
+  grpo:
+    gpus: "8 A100-40GB"
+    precision: "fp16"
+  sft:
+    gpus: "4-8 A100-40GB"
+    precision: "fp16"
+
+# -----------------------------------------------------------------------------
+# Logging & Checkpointing
+# -----------------------------------------------------------------------------
+logging:
+  framework: "wandb"
+  project: "DeepSeekMath"
+  log_interval_steps: 100
+  save_interval_steps: 1000
+  checkpoint_dir: "./checkpoints"
+  seed: 42

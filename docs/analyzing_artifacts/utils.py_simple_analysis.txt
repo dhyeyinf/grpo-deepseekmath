@@ -1,0 +1,117 @@
+**Logic Analysis for `utils.py`**
+
+This module provides essential utility functions for reproducibility, optimization, scheduling, parameter inspection, and JSON serialization. The functions are designed to be framework-agnostic (PyTorch-centric) and align strictly with the hyperparameter specifications in `config.yaml`. Below is the detailed logic for each function:
+
+---
+
+### 1. `set_seed(seed: int)`
+**Purpose**: Ensure reproducibility by setting random seeds for NumPy, PyTorch, CUDA, and Python's built-in `random` module.  
+**Logic**:  
+   - Set `random.seed(seed)` for Python's built-in random module.  
+   - Set `np.random.seed(seed)` for NumPy.  
+   - Set `torch.manual_seed(seed)` for PyTorch CPU operations.  
+   - If CUDA is available (`torch.cuda.is_available()`), set:  
+     - `torch.cuda.manual_seed(seed)` for current GPU.  
+     - `torch.cuda.manual_seed_all(seed)` for all GPUs.  
+   - Enable deterministic behavior in CuDNN (critical for reproducibility):  
+     - `torch.backends.cudnn.deterministic = True`  
+     - `torch.backends.cudnn.benchmark = False`  
+**Config Alignment**:  
+   - Uses the `seed` value from configuration sections (e.g., `base_pretraining.seed=42`, `sft.seed=42`).  
+   - Ensures all random operations (data sampling, weight initialization, dropout) yield identical results across runs.  
+
+---
+
+### 2. `get_lr_scheduler(optimizer, warmup_steps: int, total_steps: int)`
+**Purpose**: Generate a learning rate scheduler for the optimizer. Supports two schedules specified in `config.yaml`:  
+   - **Multi-step decay** (used in `base_pretraining` and `quality_policy`).  
+   - **Constant LR** (used in `sft` and `grpo`).  
+**Logic**:  
+   - **Input Validation**:  
+     - If `warmup_steps < 0` or `total_steps <= 0`, raise `ValueError`.  
+     - If `warmup_steps > total_steps`, clamp `warmup_steps = total_steps` (avoids invalid warmup).  
+   - **Schedule Selection**:  
+     - **Constant LR**: If `warmup_steps == 0`, return a `LambdaLR` scheduler with `lr_lambda = lambda _: 1.0` (no LR change).  
+     - **Multi-step Decay**: If `warmup_steps > 0`, implement the schedule from `config.yaml`:  
+       - **Warmup Phase** (`current_step < warmup_steps`):  
+         LR increases linearly from 0 to `peak_lr` (optimizer's initial LR).  
+         `lr_lambda = current_step / warmup_steps`  
+       - **Decay Phase** (`current_step >= warmup_steps`):  
+         - Step < 80% of `total_steps`: LR = `peak_lr` (multiplier = 1.0).  
+         - Step < 90% of `total_steps`: LR = `peak_lr * 0.316` (multiplier = 0.316).  
+         - Step ≥ 90% of `total_steps`: LR = `peak_lr * 0.10` (multiplier = 0.10).  
+       - `lr_lambda` is defined as a piecewise function capturing these stages.  
+   - **Scheduler Initialization**:  
+     - Return `torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)`.  
+**Config Alignment**:  
+   - Matches `base_pretraining.learning_rate.schedule`:  
+     - `warmup_steps=2000`, `total_steps` derived from `total_tokens / batch_size_tokens`.  
+     - Decay ratios: 0.316 (31.6%) at 80%, 0.10 (10%) at 90%.  
+   - For `sft` and `grpo` (constant LR): Caller passes `warmup_steps=0` to trigger constant schedule.  
+   - **Note**: The scheduler type is inferred from `warmup_steps` (0 = constant, >0 = multi-step), avoiding schedule-type arguments per the fixed function signature.  
+
+---
+
+### 3. `create_optimizer(model, lr: float, weight_decay: float)`
+**Purpose**: Initialize an AdamW optimizer with betas fixed to (0.9, 0.95) as per all optimizer configs in `config.yaml`.  
+**Logic**:  
+   - Extract model parameters via `model.parameters()`.  
+   - Initialize `torch.optim.AdamW` with:  
+     - `lr=lr` (learning rate from config, e.g., `base_pretraining.learning_rate.max_lr=4.2e-4`).  
+     - `betas=(0.9, 0.95)` (uniform across all optimizer configs).  
+     - `weight_decay=weight_decay` (e.g., `base_pretraining.optimizer.weight_decay=0.1`).  
+   - Return the optimizer instance.  
+**Config Alignment**:  
+   - Directly uses `lr` and `weight_decay` from configuration sections (e.g., `base_pretraining.optimizer`).  
+   - Betas are hardcoded to (0.9, 0.95) as no config specifies alternative values.  
+
+---
+
+### 4. `print_params(model)`
+**Purpose**: Log total and trainable parameter counts for model transparency.  
+**Logic**:  
+   - Calculate `total_params = sum(p.numel() for p in model.parameters())`.  
+   - Calculate `trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)`.  
+   - Print formatted output (e.g., using `f"{total_params:,}"` for readability).  
+**Config Alignment**:  
+   - Independent of config; serves as a diagnostic tool for all model configurations (e.g., verifying 7B param count for `DeepSeekMath-7B`).  
+
+---
+
+### 5. `write_json(data: dict, filepath: str)`
+**Purpose**: Serialize a dictionary to a JSON file with indentation for readability.  
+**Logic**:  
+   - Import `json` module (standard library).  
+   - Open `filepath` in write mode (`'w'`).  
+   - Use `json.dump(data, file, indent=4, sort_keys=True)` to write human-readable JSON.  
+   - Ensure file is closed properly via context manager (`with open(...) as f`).  
+**Config Alignment**:  
+   - Used to save configuration snapshots, training metrics, or evaluation results (e.g., logging final benchmark scores to `./logs/eval_results.json`).  
+   - No config dependencies; generic utility for any serializable data.  
+
+---
+
+### Cross-Function Dependencies & Usage Notes
+- **Seed Propagation**:  
+  `set_seed()` is called first in `main.py`, `trainer.py`, and `grpo_trainer.py` to ensure reproducibility before data loading/model initialization.  
+- **Scheduler-Optimizer Coupling**:  
+  `get_lr_scheduler()` output is passed to the trainer's training loop (e.g., `scheduler.step()` after each optimizer update).  
+- **Optimizer Initialization**:  
+  `create_optimizer()` is called in `trainer.py` and `grpo_trainer.py`’s `__init__` methods, using `lr` and `weight_decay` from config.  
+- **Parameter Logging**:  
+  `print_params()` is invoked post-model initialization in `main.py` to verify architecture (e.g., 7B params for `DeepSeekMath-7B`).  
+- **JSON Serialization**:  
+  `write_json()` is used in `evaluation.py` to save benchmark results and in `main.py` to archive experiment configs.  
+
+### Key Assumptions & Constraints
+1. **Scheduler Logic**:  
+   - The multi-step decay schedule is hardcoded to match `config.yaml` (80% → 31.6%, 90% → 10%).  
+   - Constant LR is triggered solely by `warmup_steps=0` (no additional schedule-type argument).  
+2. **Optimizer Betas**:  
+   - Fixed to (0.9, 0.95) as no config specifies alternatives; if future configs require variable betas, the function signature would need updating.  
+3. **CUDA Handling**:  
+   - `set_seed()` gracefully handles CPU-only environments (no CUDA available).  
+4. **JSON Serialization**:  
+   - Assumes `data` is JSON-serializable; non-serializable objects (e.g., tensors) must be converted to primitives upstream.  
+
+This analysis ensures `utils.py` provides robust, config-aligned utilities while adhering to the fixed function signatures and dependencies specified in the design. All logic is derived directly from `config.yaml` and the paper’s methodology.

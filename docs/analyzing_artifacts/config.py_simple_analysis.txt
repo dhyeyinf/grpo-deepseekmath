@@ -1,0 +1,137 @@
+## Logic Analysis: `config.py`
+
+### 1. Overview
+
+`config.py` defines a **Config** class that serves as the central, singleton-like configuration hub for the entire DeepSeekMath reproduction pipeline. It provides a dict‑like interface for accessing nested configuration sections (e.g., `model_cfg`, `data_cfg`, `train_cfg`, `eval_cfg`) and is imported by every other module (`tokenizer.py`, `data_loader.py`, `model.py`, `trainer.py`, `grpo_trainer.py`, `evaluator.py`, `main.py`, `utils.py`). The class is designed to be standalone (no external dependencies beyond the Python standard library) and must be fully deterministic given a fixed `config.yaml` file.
+
+### 2. Class Definition & Initialization
+
+```python
+class Config:
+    def __init__(self, config_path: str = "config.yaml", **overrides):
+        ...
+```
+
+- **Responsibility**: Load the YAML configuration file and merge any runtime overrides (`**overrides`) supplied by `main.py` or command‑line arguments.
+- **Logic**:
+  1. Parse `config.yaml` using `yaml.safe_load`.
+  2. Store the parsed dictionary in a private attribute `_cfg`.
+  3. Apply any keyword overrides (e.g., `overrides={"train": {"lr": 1e-5}}`) by recursively updating the corresponding nested keys.
+  4. Validate that all required top‑level sections exist (`model`, `data`, `base_pretraining`, `sft`, `grpo`, `evaluation`, `hardware`, `logging`). Raise `ValueError` if any are missing.
+- **Dependencies**: None (only `yaml` from PyYAML, which is a standard dependency).
+
+### 3. Method: `load()`
+
+```python
+def load(self, config_path: str) -> None:
+```
+
+- **Responsibility**: Re‑load or initially load the configuration from a YAML file. This is useful when the user wants to switch configuration files at runtime (e.g., different experiment seeds).
+- **Logic**:
+  1. Open and parse the YAML file.
+  2. Replace the internal `_cfg` dictionary with the newly parsed content.
+  3. Re‑validate the presence of all required sections.
+- **Called by**: `main.py` at startup if a custom path is provided; otherwise `__init__` handles loading.
+
+### 4. Method: `update()`
+
+```python
+def update(self, **kwargs) -> None:
+```
+
+- **Responsibility**: Perform a deep update of the configuration dictionary. This allows fine‑grained overrides without replacing the entire config.
+- **Logic**:
+  1. For each key‑value pair in `kwargs`, recursively merge the value into `_cfg`.
+  2. If a key points to a nested dict (e.g., `model={"hidden_size": 4096}`), merge it with the existing `_cfg["model"]` rather than overwriting the whole section.
+  3. If a key is new (not in `_cfg`), add it at the appropriate nesting level.
+- **Example usage**:
+  ```python
+  cfg.update(grpo={"group_size": 32}, train={"lr": 5e-5})
+  ```
+- **Important**: This method must preserve all other keys unchanged. It is used by `main.py` to apply command‑line overrides.
+
+### 5. Method: `get()`
+
+```python
+def get(self, key: str, default=None):
+```
+
+- **Responsibility**: Provide a dict‑like access to configuration values using dot‑notation for nested keys.
+- **Logic**:
+  1. Split `key` by `.` to traverse nested dictionaries.
+  2. Return the leaf value if found; otherwise return `default`.
+  3. If any intermediate key is missing, return `default` (or raise `KeyError` if `default` is not provided—behavior should be consistent with `dict.get`).
+- **Examples**:
+  - `cfg.get("model.hidden_size")` → `4096`
+  - `cfg.get("grpo.group_size")` → `64`
+  - `cfg.get("nonexistent.key", 42)` → `42`
+- **Used by**: All modules that need to read hyperparameters (e.g., `trainer.py` reads `cfg.get("train.lr")`, `grpo_trainer.py` reads `cfg.get("grpo.kl_coefficient")`).
+
+### 6. Nested Configuration Sections
+
+The Config object exposes the following top‑level sections, each a dictionary:
+
+| Section | Key Path | Contents |
+|---------|----------|----------|
+| `model_cfg` | `cfg.get("model")` | `hidden_size`, `num_layers`, `num_attention_heads`, `vocab_size`, `max_context_length`, `initializer_range`, `rms_norm_eps` |
+| `data_cfg` | `cfg.get("data")` | `corpus`, `common_crawl`, `fasttext_classifier`, `decontamination`, `sft`, `grpo` |
+| `base_pretraining_cfg` | `cfg.get("base_pretraining")` | `total_tokens`, `batch_size_tokens`, `max_context_length`, `optimizer`, `learning_rate`, `precision`, `gradient_clipping`, `gradient_accumulation_steps`, `checkpoint_interval_steps`, `seed` |
+| `quality_policy_cfg` | `cfg.get("quality_policy")` | (used only for corpus validation experiments) |
+| `sft_cfg` | `cfg.get("sft")` | `num_steps`, `batch_size`, `learning_rate`, `lr_schedule`, `optimizer`, `max_context_length`, `precision`, `seed` |
+| `grpo_cfg` | `cfg.get("grpo")` | `policy`, `reward_model`, `group_size`, `kl_coefficient`, `clip_epsilon`, `reward_normalization`, `advantage_type`, `updates_per_batch`, `replay_buffer_ratio`, `num_iterations`, `seed` |
+| `eval_cfg` | `cfg.get("evaluation")` | `benchmarks`, `self_consistency`, `pass_at_k`, `maj_at_k`, `prompting` |
+| `hardware_cfg` | `cfg.get("hardware")` | `base_pretraining`, `grpo`, `sft` (GPU counts, precision, gradient checkpointing) |
+| `logging_cfg` | `cfg.get("logging")` | `framework`, `project`, `log_interval_steps`, `save_interval_steps`, `checkpoint_dir`, `seed` |
+
+### 7. Access Pattern in Other Modules
+
+Every module imports the singleton Config instance and accesses parameters via `cfg.get()`:
+
+```python
+# In model.py
+from config import cfg
+hidden_size = cfg.get("model.hidden_size")
+num_layers = cfg.get("model.num_layers")
+
+# In trainer.py
+lr = cfg.get("train.lr")  # note: in config.yaml this is under "sft.learning_rate"
+```
+
+**Important**: The design document mentions `train_cfg` but the actual `config.yaml` stores SFT hyperparameters under `sft`. The `get()` method must be flexible enough to handle both the dotted path and the actual YAML structure. Modules must use the exact keys as they appear in `config.yaml`.
+
+### 8. Integration with `utils.py`
+
+`utils.py` provides helper functions (`create_optimizer`, `get_lr_scheduler`) that also read from `Config`:
+
+- `create_optimizer(model, cfg)` reads `cfg.get("train.optimizer")` (or `cfg.get("sft.optimizer")` depending on context) to configure AdamW with the correct `lr`, `beta1`, `beta2`, `weight_decay`.
+- `get_lr_scheduler(optimizer, cfg)` reads the learning rate schedule parameters from the appropriate config section.
+
+### 9. Error Handling & Validation
+
+- **Missing keys**: `get()` returns `default` (defaulting to `None`) if a key is not found. This avoids hard crashes but requires callers to handle `None` appropriately.
+- **Type mismatches**: No runtime type checking is performed in `Config`. It is the responsibility of each module to cast values to the expected type (e.g., `int(cfg.get("grpo.group_size"))`).
+- **YAML parsing errors**: If `config.yaml` is malformed, `__init__` should raise a clear `yaml.YAMLError` with the file path.
+
+### 10. Reproducibility Guarantees
+
+- The `seed` field in `logging` and each training section is read via `cfg.get()` and passed to `utils.set_seed()` before any training begins.
+- The Config object itself is immutable after initialization (except via `update()`), ensuring that all modules see a consistent configuration throughout the run.
+
+### 11. Summary of Logic Flow
+
+```
+main.py
+  └─ Config(config_path="config.yaml")
+       ├─ load() → parse YAML → _cfg dict
+       ├─ update(**kwargs) → deep merge overrides
+       └─ cfg.get("model.hidden_size") → traverse _cfg["model"]["hidden_size"]
+            │
+            ├─ model.py reads model_cfg
+            ├─ data_loader.py reads data_cfg
+            ├─ trainer.py reads sft_cfg / base_pretraining_cfg
+            ├─ grpo_trainer.py reads grpo_cfg
+            ├─ evaluator.py reads eval_cfg
+            └─ utils.py reads any section via cfg.get()
+```
+
+This design ensures that a single source of truth (`config.yaml`) drives all hyperparameters, and the `Config` class provides a clean, dict‑like API for accessing them throughout the codebase.
